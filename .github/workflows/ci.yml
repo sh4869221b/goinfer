@@ -280,6 +280,13 @@ jobs:
       - name: populate module cache for cross-repo citations (cuda's requires)
         run: cd backend/cuda && go mod download
 
+      # The G46 measurement cites an upstream archive branch absent from fork checkouts.
+      - name: fetch the pinned G46 measurement if missing
+        run: |
+          if ! git rev-parse --verify --quiet "7cb04cd1c^{commit}"; then
+            git fetch --no-tags https://github.com/townsendmerino/goinfer.git refs/heads/archive/g46-2026-10-21
+          fi
+
       # A PINNED record's aikit citations are checked at the aikit version the pinned commit required, read from
       # the module cache, and the steps above download only the versions go.mod requires today. The lint lists
       # what its pinned records need, so a new pinned record needs no edit here. Two commands, not a pipe: this
