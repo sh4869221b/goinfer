@@ -34,6 +34,9 @@ func TestPlamo3Parity(t *testing.T) {
 	}
 	defer m.Close()
 	a := m.w.Arch
+	if cfg := m.Config(); cfg.PlamoWindowSize != 4 || cfg.WindowSize != cfg.PlamoWindowSize {
+		t.Fatalf("PLaMo window size: got %d (shared %d), want 4", cfg.PlamoWindowSize, cfg.WindowSize)
+	}
 	if a.RMSAddOne || a.NormPlacement != darch.NormSandwich4 || !a.QKNorm || a.IsGlobalLayer(0) || !a.IsGlobalLayer(1) {
 		t.Fatalf("incorrect descriptor: %+v", a)
 	}

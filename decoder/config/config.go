@@ -14,6 +14,8 @@ import (
 // per-family groups below). The per-layer local:global attention pattern is derived at load time (LayerTypes, else
 // SlidingWindowPattern), not stored per layer. The example values in the trailing comments are Gemma 3 270M.
 type Config struct {
+	// PlamoWindowSize exposes the shared window_size value on PLaMo model snapshots.
+	PlamoWindowSize     int    `json:"-"`
 	PlamoScaleEmbedding bool   `json:"scale_embedding"`
 	PlamoLinearType     string `json:"linear_type"`
 	TieWordEmbeddings   bool   `json:"tie_word_embeddings"`

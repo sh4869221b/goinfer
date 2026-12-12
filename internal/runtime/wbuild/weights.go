@@ -121,10 +121,7 @@ func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture,
 		return buildNemotronWeights(cfg, arch, st, quant, embedInt4, needCanonical, skipRow4, sink, id, abort, &h) // per-layer mamba | attention | mlp
 	}
 	if arch.Name == "plamo3" {
-		if lora != nil {
-			return nil, fmt.Errorf("decoder: LoRA merge unsupported for plamo3")
-		}
-		return buildPlamo3Weights(cfg, arch, st, quant, embedInt4, needCanonical, skipRow4, sink, id, abort, &h)
+		return buildPlamo3Weights(cfg, arch, st, quant, embedInt4, needCanonical, skipRow4, lora, sink, id, abort, &h)
 	}
 	if arch.Name == "phi3" {
 		if lora != nil {

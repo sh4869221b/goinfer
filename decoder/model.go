@@ -669,6 +669,7 @@ func closeBackend(be Backend) {
 // is no supported way to reconfigure a loaded model.
 func (m *Model) Config() *Config {
 	c := m.w.Cfg
+	c.PlamoWindowSize = c.WindowSize
 	return &c
 }
 

@@ -23,7 +23,10 @@ func foldPlamoNorm(st *safetensors.SafetensorsFile, name string, size int, offse
 	return out, nil
 }
 
-func buildPlamo3Weights(cfg *config.Config, arch *darch.Architecture, st *safetensors.SafetensorsFile, quant QuantMode, embedInt4, needCanonical, skipRow4 bool, sink *StreamWriter, id string, abort <-chan struct{}, h *Hooks) (*darch.Weights, error) {
+func buildPlamo3Weights(cfg *config.Config, arch *darch.Architecture, st *safetensors.SafetensorsFile, quant QuantMode, embedInt4, needCanonical, skipRow4 bool, lora LoRAMerger, sink *StreamWriter, id string, abort <-chan struct{}, h *Hooks) (*darch.Weights, error) {
+	if lora != nil {
+		return nil, fmt.Errorf("decoder: LoRA merge unsupported for plamo3")
+	}
 	hidden, inter, vocab := arch.HiddenDim, arch.IntermediateDim, arch.VocabSize
 	hd := arch.HeadDim
 	qDim, kvDim := arch.NumHeads*hd, arch.NumKVHeads*hd
