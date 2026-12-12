@@ -11,7 +11,7 @@
   "programs": [
     "testdata/plamo3-tiny"
   ],
-  "deps_hash": "sha256:f7551ac0546fc2706056c8f8051ca942b2c3c9aaa48456820ee2dc8759f528b8",
+  "deps_hash": "sha256:6f4db6002bf918a46f7e2151ceb572ee80453727cb97755d78aee2ffffd5a2ee",
   "status": "pending",
   "validated_at": null,
   "date": "2026-11-06",
