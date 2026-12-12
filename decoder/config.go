@@ -26,6 +26,3 @@ func loadDirConfig(dir string) (*Config, error) {
 	}
 	return config.Parse(os.DirFS(dir), "config.json", b)
 }
-
-// lenientConfigJSON makes a model config file's Python non-finite tokens parse (config.LenientJSON).
-func lenientConfigJSON(b []byte) []byte { return config.LenientJSON(b) }

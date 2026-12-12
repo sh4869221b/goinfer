@@ -850,7 +850,11 @@ func render(files []File) string {
 // CacheRoot is the directory every pulled model lands under: <user cache>/goinfer/models. The serve
 // web UI confines its load route to it, so CacheDir must stay a subdirectory of this.
 func CacheRoot() (string, error) {
-	return checkpoint.CacheRoot()
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return checkpoint.ModelsDir(base), nil
 }
 
 // CacheHelp is the sentence --help prints about where `pull` puts models and what moves it.

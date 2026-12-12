@@ -4,7 +4,6 @@ import (
 	"github.com/townsendmerino/goinfer/internal/runtime/cpuengine"
 	"github.com/townsendmerino/goinfer/internal/runtime/wbuild"
 	"math"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -106,9 +105,10 @@ type fitCheck struct {
 	// cfg, effCtx, pinned, kvF16, kvI8 carry what re-pricing needs to recompute KV at a SMALLER context when the load does not fit and the
 	// caller never pinned one (see smallerFittingContext). cfg is nil when the GGUF's config could not be read: kvBytes stays 0 and unknown
 	// proceeds.
-	cfg    *Config
-	effCtx int  // the context KV was priced at: opts.ResidentContext if pinned, else cfg.MaxPositions
-	pinned bool // true when the caller explicitly requested effCtx (an explicit request that
+	cfg       *Config
+	configErr error // A query can report an unpriced directory, but Load must return its config error.
+	effCtx    int   // the context KV was priced at: opts.ResidentContext if pinned, else cfg.MaxPositions
+	pinned    bool  // true when the caller explicitly requested effCtx (an explicit request that
 	// cannot be honoured is refused, never silently downgraded)
 	kvF16   bool
 	kvI8    bool
@@ -215,6 +215,9 @@ func fitDecline(d *mem.Decline) *FitDeclineError {
 // auto-pinned to it, reported, and proceeds; an unpinned load that does not fit even at ctxFloor is refused. KV is always priced, at the
 // model's own maximum when nothing is pinned, because nothing else bounds the CPU cache's growth.
 func guardFit(f *fitCheck) (int, error) {
+	if f.configErr != nil {
+		return 0, f.configErr
+	}
 	c := f.check()
 	fit := mem.SolveHost(c.HostLoad, mem.HostMachine(c.Available), c.Policy)
 	if fit.Decline != nil {
@@ -476,11 +479,12 @@ func q4kKeptBytes(g *gguf.GGUFFile, name string, dims []int) (float64, bool) {
 // design treats as worse than not pricing at all. Element counts do not depend on the on-disk dtype, and are priced at the REQUESTED load
 // quant, as estimateGGUFWeightBytes does.
 func estimateSafetensorsWeightBytes(dir string, q quantMode) int64 {
-	return estimateSafetensorsWeightBytesWith(dir, q, nil)
+	cfg, _ := loadDirConfig(dir) // Unknown configs still allow a shape-only estimate.
+	return estimateSafetensorsWeightBytesWith(dir, q, nil, cfg)
 }
 
 // estimateSafetensorsWeightBytesWith is estimateSafetensorsWeightBytes priced under a load's seams.
-func estimateSafetensorsWeightBytesWith(dir string, q quantMode, seams *loadSeams) int64 {
+func estimateSafetensorsWeightBytesWith(dir string, q quantMode, seams *loadSeams, cfg *Config) int64 {
 	st, err := openCheckpointMmap(dir)
 	if err != nil {
 		return 0 // unknown ⇒ proceed
@@ -490,7 +494,7 @@ func estimateSafetensorsWeightBytesWith(dir string, q quantMode, seams *loadSeam
 	r.Matrix = quantBytesPerElem(q)
 	// The token embedding and LM head are held at q.Embedding() (int8 under int4), not at q.
 	r.Embedding = quantBytesPerElem(q.Embedding())
-	if cfg, cerr := loadConfig(os.DirFS(dir), "config.json"); cerr == nil {
+	if cfg != nil {
 		if qc, qerr := wbuild.ParseCheckpointQuantConfig(cfg); qerr == nil && qc != nil && qc.Method == "mlx" {
 			r.MLXBits = qc.Bits
 		}
@@ -544,10 +548,6 @@ func fitCheckFor(path, quantName string, quant quantMode, opts Options) *fitChec
 
 // fitCheckForAt is fitCheckFor with the available-memory reading passed in (read is called once, first).
 func fitCheckForAt(path, quantName string, quant quantMode, opts Options, read func() int64) *fitCheck {
-	return fitCheckForConfig(path, quantName, quant, opts, read, nil)
-}
-
-func fitCheckForConfig(path, quantName string, quant quantMode, opts Options, read func() int64, cfg *Config) *fitCheck {
 	if quantName == "" {
 		quantName = "f32"
 	}
@@ -595,13 +595,13 @@ func fitCheckForConfig(path, quantName string, quant quantMode, opts Options, re
 	// A safetensors directory (or any other non-.gguf path — .giw streamed-weights included):
 	// openCheckpointMmap/loadConfig fail cleanly on anything that is not a plain safetensors
 	// checkpoint, which is "unknown ⇒ proceed", same as every other unreadable source here.
-	f.weightBytes = estimateSafetensorsWeightBytesWith(path, quant, opts.seams)
-	if cfg == nil {
-		var err error
-		cfg, err = loadDirConfig(path)
-		if err != nil {
-			return f
+	cfg, err := loadDirConfig(path)
+	f.weightBytes = estimateSafetensorsWeightBytesWith(path, quant, opts.seams, cfg)
+	if err != nil {
+		if quant != quantInt4Mix && quant != quantQ4K {
+			f.configErr = err
 		}
+		return f
 	}
 	return f.priceCtxAndKV(cfg, opts)
 }

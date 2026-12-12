@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -698,4 +699,18 @@ func Parse(fsys fs.FS, name string, b []byte) (*Config, error) {
 	}
 	c.Sampling = samplingFromGenerationConfig(fsys, path.Join(path.Dir(name), "generation_config.json"))
 	return &c, nil
+}
+
+// EmbeddingTie returns the explicit tie_word_embeddings setting, preferring the top level over text_config.
+func EmbeddingTie(b []byte) *bool {
+	var c struct {
+		Tie  *bool `json:"tie_word_embeddings"`
+		Text struct {
+			Tie *bool `json:"tie_word_embeddings"`
+		} `json:"text_config"`
+	}
+	if json.Unmarshal(LenientJSON(b), &c) != nil {
+		return nil
+	}
+	return cmp.Or(c.Tie, c.Text.Tie)
 }

@@ -536,20 +536,11 @@ func Load(dir string, opts Options) (*Model, error) {
 		defer lora.Close()
 	}
 
-	// The fit guard runs here: after the quant is resolved (it moves the weight term more than anything else) and before
-	// loadWeights allocates a byte. Refusing after the allocation would be refusing after the swap storm it exists to prevent.
-	// The guard may return a smaller context to pin than requested (0 = unrequested, the common case); it is applied to opts here,
-	// before opts.ResidentContext is read again below (resCtxReq) and by the banner, so the user gets a working server with a
-	// visible, honest limit instead of swap on the first big request.
-	var cfg *Config
-	if !strings.HasSuffix(dir, ".gguf") && quant != quantInt4Mix && quant != quantQ4K {
-		cfg, err = loadDirConfig(dir)
-		if err != nil {
-			closeBackend(be)
-			return nil, err
-		}
-	}
-	pinnedCtx, err := guardFit(fitCheckForConfig(dir, opts.Quant, quant, opts, hostRAMAvailable, cfg))
+	// Price the chosen quant before allocating weights. The fit decision and the
+	// load share the verified config, even if the checkpoint changes on disk.
+	// Apply any automatic cap before the resident backend reads its context.
+	fit := fitCheckFor(dir, opts.Quant, quant, opts)
+	pinnedCtx, err := guardFit(fit)
 	if err != nil {
 		closeBackend(be)
 		return nil, err
@@ -558,7 +549,7 @@ func Load(dir string, opts Options) (*Model, error) {
 		opts.ResidentContext = pinnedCtx
 	}
 
-	w, err := loadWeights(dir, weightLoadOpts{quant: quant, embedInt4: opts.EmbedInt4, nativeExperts: opts.NativeExperts, needCanonical: wantsCanonicalInt4(opts.Backend, be), skipRow4: !wbuild.WantsRow4Fallback(opts.layoutBackend()), amd64Row4: opts.Knobs.values()["GOINFER_AMD64_ROW4"] == "1", lora: lora, abort: opts.LoadAbort, seams: opts.seams, cfg: cfg})
+	w, err := loadWeights(dir, weightLoadOpts{quant: quant, embedInt4: opts.EmbedInt4, nativeExperts: opts.NativeExperts, needCanonical: wantsCanonicalInt4(opts.Backend, be), skipRow4: !wbuild.WantsRow4Fallback(opts.layoutBackend()), amd64Row4: opts.Knobs.values()["GOINFER_AMD64_ROW4"] == "1", lora: lora, abort: opts.LoadAbort, seams: opts.seams, cfg: fit.cfg})
 	if err != nil {
 		closeBackend(be)
 		return nil, err

@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"hash"
 	"math"
@@ -113,28 +112,8 @@ func programForConfigDir(dir string) (*layerProgram, error) {
 	if err != nil {
 		return nil, err
 	}
-	if tied, ok := configTie(raw); ok {
-		arch.TiedLMHead = tied
+	if tied := config.EmbeddingTie(raw); tied != nil {
+		arch.TiedLMHead = *tied
 	}
 	return buildProgram(arch, configExperts(arch)), nil
-}
-
-// configTie reads tie_word_embeddings from the same config bytes used to build the program.
-func configTie(b []byte) (tied, ok bool) {
-	var c struct {
-		Tie  *bool `json:"tie_word_embeddings"`
-		Text struct {
-			Tie *bool `json:"tie_word_embeddings"`
-		} `json:"text_config"`
-	}
-	if json.Unmarshal(lenientConfigJSON(b), &c) != nil {
-		return false, false
-	}
-	switch {
-	case c.Tie != nil:
-		return *c.Tie, true
-	case c.Text.Tie != nil:
-		return *c.Text.Tie, true
-	}
-	return false, false
 }

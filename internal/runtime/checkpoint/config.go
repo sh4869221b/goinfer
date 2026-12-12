@@ -17,20 +17,17 @@ const (
 	MaxConfigBytes       = 4 << 20
 )
 
-// CacheRoot is the model directory shared by pull and on-disk model loaders.
-func CacheRoot() (string, error) {
-	base, err := os.UserCacheDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(base, "goinfer", "models"), nil
+// ModelsDir is the common model root under the user cache directory.
+func ModelsDir(userCache string) string {
+	return filepath.Join(userCache, "goinfer", "models")
 }
 
 func requiresMarker(dir string) bool {
-	cache, err := CacheRoot()
+	base, err := os.UserCacheDir()
 	if err != nil {
 		return false
 	}
+	cache := ModelsDir(base)
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return false
