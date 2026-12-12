@@ -8,10 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"testing"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 // writeHalfFixture re-encodes the tiny fixture at src as a checkpoint of 16-bit tensors (dtype "BF16" or "F16": every tensor, norms
@@ -24,7 +23,7 @@ func writeHalfFixture(t *testing.T, src, dtype string) string {
 	}
 	defer st.Close()
 	names := slices.Clone(st.Names())
-	sort.Strings(names)
+	slices.Sort(names)
 	hdr := map[string]any{}
 	var data []byte
 	for _, n := range names {

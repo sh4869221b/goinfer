@@ -7,8 +7,7 @@ import (
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 	"math"
 
-	"github.com/townsendmerino/aikit/linalg"
-	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 // The Mamba-2 mixer (Nemotron-H) on the resident runner, on top of mamba_kernels_msl.go's conv → SSM → gated-norm chain:
@@ -23,6 +22,18 @@ var mambaSrcPlantForTest [2]string
 
 // mambaResetSkipForTest makes resetMamba leave the state alone: gate S's planted defect, set by tests in this package only.
 var mambaResetSkipForTest bool
+
+// mambaState holds the resident's Mamba-2 mixer parameters, pipelines, per-token scratch, and geometry uniforms.
+// mamba nil means no Mamba layers; every other field stays zero-valued.
+type mambaState struct {
+	mamba                                                      *mambaParams
+	pMbConv, pMbSSM, pMbGNorm                                  Pipeline
+	pMbConvSeq, pMbSSMSeq, pMbGNormRows                        Pipeline
+	uMbNormGroups                                              Buffer
+	mbProj, mbConv, mbY, mbGated, mbGq, mbGSc                  Buffer // per-token scratch
+	uMbConvDim, uMbK, uMbDInner, uMbNH, uMbHD, uMbDS           Buffer
+	uMbRep, uMbGSize, uMbDtBase, uMbGroupSize, uMbZero, uMbEps Buffer
+}
 
 // mambaParams is the mixer's model-level geometry, uniform across the Mamba layers.
 type mambaParams struct {
@@ -45,8 +56,8 @@ type mambaLayer struct {
 
 // buildMamba returns the model's Mamba-2 geometry, or nil for a model with no Mamba layer. Granite-4.0-H declines: its
 // embedding and residual multipliers are not folded on Metal.
-func buildMamba(m *decoder.Model) (*mambaParams, error) {
-	if _, ok := m.BackendView().Granite(); ok {
+func buildMamba(m residentModel) (*mambaParams, error) {
+	if g, ok := m.BackendView().Granite(); ok && g.NHeads > 0 {
 		return nil, fmt.Errorf("metal: Granite-4.0-H's embedding and residual multipliers are not folded on Metal; it runs on the CPU")
 	}
 	np, ok := m.BackendView().Nemotron()
@@ -71,7 +82,7 @@ func buildMamba(m *decoder.Model) (*mambaParams, error) {
 }
 
 // buildMambaLayer uploads layer l's Mamba-2 weights and allocates its state, zeroed.
-func buildMambaLayer(d *Device, m *decoder.Model, l, hidden int, p *mambaParams) (*mambaLayer, error) {
+func buildMambaLayer(d *Device, m residentModel, l, hidden int, p *mambaParams) (*mambaLayer, error) {
 	inProj, convW, convB, aLog, dW, dtBias, normW, outProj := m.BackendView().Layer(l).GraniteMambaWeights()
 	// The projections as the load holds them: int8 already on a quantized load, else quantized here from the f32, the same
 	// codes either way.
@@ -166,7 +177,7 @@ func (r *resident) resetMamba() {
 
 // allocMambaSlots is allocRecurrentSlots for the Mamba-2 layers: each gets its own conv window and SSM state for each of n KV
 // slots, zeroed, slot 0's the pair it was built with.
-func (r *resident) allocMambaSlots(m *decoder.Model, n int) error {
+func (r *resident) allocMambaSlots(m residentModel, n int) error {
 	if r.mamba == nil || n < 2 {
 		return nil
 	}
@@ -195,16 +206,23 @@ func orZeros(v []float32, n int) []float32 {
 	return v
 }
 
-// resetRecurrent zeroes every recurrent mixer's state (DeltaNet and Mamba-2), as a fresh sequence needs.
+// resetRecurrent zeroes every recurrent mixer's state (DeltaNet, Mamba-2 and Inkling 2), as a fresh sequence needs.
 func (r *resident) resetRecurrent() {
 	r.resetDeltaNet()
+	r.resetShortConv()
 	r.resetMamba()
+	r.resetInkling2()
 }
 
-// resetRecurrentSlot zeroes KV slot s's recurrent state, DeltaNet's and Mamba-2's: the slot's own, or the layers' one pair on
-// a one-slot build. The executor must be stopped first.
+// resetRecurrentSlot zeroes KV slot s's recurrent state (DeltaNet, Mamba-2, short convolution and Inkling 2): the slot's own, or the
+// layers' one set on a one-slot build. The executor must be stopped first.
 func (r *resident) resetRecurrentSlot(s int) {
+	if r.ckptSlot == s {
+		r.ckptSlot = -1
+	}
 	r.resetDeltaNetSlot(s)
+	r.resetShortConvSlot(s)
+	r.resetInkling2()
 	if r.mamba == nil || mambaResetSkipForTest {
 		return
 	}

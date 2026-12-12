@@ -1,8 +1,10 @@
 package main
 
 import (
+	"maps"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -460,7 +462,7 @@ func skipOptions(words []string, argOpts string) []string {
 }
 
 // commands expands a command line into the segments it runs: assignments are lifted off each segment, reserved words and
-// wrappers (env, sudo, timeout, `timing_lock.py run … --`) are unwrapped, and `bash -c '…'` and `ssh host …` are parsed
+// wrappers (env, sudo, timeout, `repotool timing-lock run … --`) are unwrapped, and `bash -c '…'` and `ssh host …` are parsed
 // inside, to depth 4. An `export NAME=value` applies to the segments after it.
 func commands(s string) ([]segment, bool) {
 	return commandsDepth(s, 0, map[string]string{})
@@ -471,9 +473,14 @@ func commandsDepth(s string, depth int, exported map[string]string) ([]segment, 
 	if !ok || depth > 4 {
 		return nil, false
 	}
+	if exported == nil {
+		exported = map[string]string{}
+	}
 	var out []segment
 	for _, words := range segs {
-		seg := segment{env: copyEnv(exported)}
+		env := make(map[string]string, len(exported))
+		maps.Copy(env, exported)
+		seg := segment{env: env}
 		for len(words) > 0 {
 			words = liftEnv(words, seg.env)
 			if len(words) == 0 {
@@ -491,8 +498,8 @@ func commandsDepth(s string, depth int, exported map[string]string) ([]segment, 
 				}
 				continue
 			}
-			if strings.HasSuffix(base, "timing_lock.py") || (strings.HasPrefix(base, "python") && len(words) > 1 && strings.HasSuffix(words[1], "timing_lock.py")) {
-				if i := indexOf(words, "--"); i >= 0 {
+			if timingLockRun(base, words) {
+				if i := slices.Index(words, "--"); i >= 0 {
 					words = words[i+1:]
 					continue
 				}
@@ -513,7 +520,7 @@ func commandsDepth(s string, depth int, exported map[string]string) ([]segment, 
 			continue
 		}
 		if inner, ok := shellScript(base, words); ok {
-			sub, subOK := commandsDepth(inner, depth+1, copyEnv(seg.env))
+			sub, subOK := commandsDepth(inner, depth+1, maps.Clone(seg.env))
 			if !subOK {
 				return nil, false
 			}
@@ -536,6 +543,25 @@ func commandsDepth(s string, depth int, exported map[string]string) ([]segment, 
 	return out, true
 }
 
+// timingLockRun reports whether words start the timing-lock wrapper, whose command follows `--`: `repotool timing-lock run`,
+// as a built binary or `go run ./cmd/repotool`, or the older `[python3] timing_lock.py`.
+func timingLockRun(base string, words []string) bool {
+	if strings.HasSuffix(base, "timing_lock.py") || (strings.HasPrefix(base, "python") && len(words) > 1 && strings.HasSuffix(words[1], "timing_lock.py")) {
+		return true
+	}
+	if base == "go" && len(words) > 2 && words[1] == "run" {
+		words = words[2:]
+		i := slices.IndexFunc(words, func(w string) bool { return filepath.Base(w) == "repotool" })
+		if i < 0 {
+			return false
+		}
+		words = words[i:]
+	} else if base != "repotool" {
+		return false
+	}
+	return len(words) > 2 && words[1] == "timing-lock" && words[2] == "run"
+}
+
 func liftEnv(words []string, env map[string]string) []string {
 	for len(words) > 0 && assignRe.MatchString(words[0]) {
 		k, v, _ := strings.Cut(words[0], "=")
@@ -543,23 +569,6 @@ func liftEnv(words []string, env map[string]string) []string {
 		words = words[1:]
 	}
 	return words
-}
-
-func copyEnv(m map[string]string) map[string]string {
-	c := make(map[string]string, len(m))
-	for k, v := range m {
-		c[k] = v
-	}
-	return c
-}
-
-func indexOf(words []string, w string) int {
-	for i, x := range words {
-		if x == w {
-			return i
-		}
-	}
-	return -1
 }
 
 // shellScript returns the script of `bash|sh|zsh|dash|ksh [options] -c SCRIPT`: the c may share a cluster (-lc, -ec),

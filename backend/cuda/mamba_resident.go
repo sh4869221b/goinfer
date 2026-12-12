@@ -6,10 +6,11 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
+	"github.com/townsendmerino/goinfer/internal/runtime/program"
 )
 
 // The Mamba-2 mixer (Nemotron-H) and the non-gated squared-ReLU MLP on the resident runner. A Nemotron-H block carries ONE operation (cudaMixerOf, from the program): the Mamba-2 mixer, attention, or the MLP, each behind
@@ -39,9 +40,9 @@ func (p *mambaParams) ssmFloats() int { return p.nHeads * p.headDim * p.dState }
 
 // buildMambaParams returns the model's Mamba-2 geometry, or nil for a model with no Mamba layer. Granite-4.0-H and an int8 load decline by name:
 // Granite's embedding and residual multipliers are not folded here, and int8 projections would be re-quantized to int4 without notice.
-func buildMambaParams(m *decoder.Model) (*mambaParams, error) {
+func buildMambaParams(m residentModel) (*mambaParams, error) {
 	bv := m.BackendView()
-	if _, ok := bv.Granite(); ok {
+	if g, ok := bv.Granite(); ok && g.NHeads > 0 {
 		return nil, fmt.Errorf("Granite-4.0-H's embedding and residual multipliers are not folded on CUDA; it runs on the CPU")
 	}
 	np, ok := bv.Nemotron()
@@ -65,7 +66,7 @@ func buildMambaParams(m *decoder.Model) (*mambaParams, error) {
 
 // recurrentInt8Load reports whether m was loaded with int8 projections (int8, int8int8, or int4mix's attention), which a Nemotron-H build would run at
 // int4 against the CPU's int8.
-func recurrentInt8Load(m *decoder.Model) bool {
+func recurrentInt8Load(m residentModel) bool {
 	switch m.Quant() {
 	case "int8", "int8int8", "int4mix":
 		return true
@@ -82,7 +83,7 @@ type hostMamba struct {
 
 // packMambaLayer plans layer l's Mamba-2 weights: in_proj [projDim, hidden] and out_proj [hidden, dInner] as per-row int8 (the codes the load holds, or
 // quantized at upload from the f32, the same codes either way), and packs headP = {-exp(aLog) in f64, dtBias, D} per head.
-func packMambaLayer(m *decoder.Model, l, hidden int, p *mambaParams) (hostMamba, error) {
+func packMambaLayer(m residentModel, l, hidden int, p *mambaParams) (hostMamba, error) {
 	bv := m.BackendView()
 	inProj, convW, convB, aLog, dW, dtBias, normW, outProj := bv.Layer(l).GraniteMambaWeights()
 	var inWM, outWM linalg.WeightMat
@@ -133,7 +134,7 @@ func (L *cudaLayer) isMLA() bool      { return L.mixer == decoder.MixerMLA }
 
 // noKV reports whether the layer holds no attention K/V: the recurrent mixers and a feed-forward-only block.
 func (L *cudaLayer) noKV() bool {
-	return L.isDeltaNet() || L.mixer == decoder.MixerMamba || L.mixer == decoder.MixerNone
+	return L.isDeltaNet() || L.mixer == decoder.MixerShortConv || L.mixer == decoder.MixerMamba || L.mixer == decoder.MixerNone
 }
 
 // loadMambaKernels compiles mamba.ptx and nongated_act.ptx and binds the pipelines, and allocates the mixer's per-token scratch. needNonGated is true when
@@ -157,11 +158,9 @@ func (r *cudaResident) loadMambaKernels(p *mambaParams, needNonGated bool) error
 	load(&r.mbSSMP, mod, "mamba_ssm")
 	load(&r.mbGNormP, mod, "mamba_gnorm")
 	if needNonGated {
-		ng, ne := r.dev.CompileLibrary(nongatedActPTX)
-		if ne != nil {
-			return fmt.Errorf("cuda: JIT nongated_act.ptx: %w", ne)
+		if err := r.loadNonGatedKernel(); err != nil {
+			return err
 		}
-		load(&r.relu2QuantP, ng, "relu2_quant")
 	}
 	if lerr != nil {
 		return lerr
@@ -200,27 +199,92 @@ func (r *cudaResident) mambaMixer(Ly *cudaLayer) error {
 		gpu.ArgValue(int32(p.dInner/p.normGroups)), gpu.ArgValue(r.eps), gpu.ArgValue(int32(0))); e != nil {
 		return e
 	}
-	if e := r.launch(r.fQ, onecfg(256, 256*4), Arg(r.mbGated), gpu.ArgValue(int32(p.dInner)), Arg(r.mbGq), Arg(r.mbGSc)); e != nil {
+	if e := r.launch(r.fQ, r.actCfg(256, 256*4, p.dInner), Arg(r.mbGated), gpu.ArgValue(int32(p.dInner)), Arg(r.mbGq), Arg(r.mbGSc)); e != nil {
 		return e
 	}
 	return r.doG(Ly.mbOut, r.mbGq, r.mbGSc, nullBias, r.x, 1)
 }
 
+// loadNonGatedKernel compiles nongated_act.ptx and binds relu2_quant and gelu_tanh_quant for non-gated FFN layers.
+func (r *cudaResident) loadNonGatedKernel() error {
+	if r.relu2QuantP != (Pipeline{}) {
+		return nil
+	}
+	ng, ne := r.dev.CompileLibrary(nongatedActPTX)
+	if ne != nil {
+		return fmt.Errorf("cuda: JIT nongated_act.ptx: %w", ne)
+	}
+	var lerr error
+	load := func(dst *Pipeline, m Library, name string) {
+		pl, pe := r.dev.NewComputePipeline(m, name)
+		if pe != nil {
+			lerr = fmt.Errorf("cuda: non-gated kernel %q: %w", name, pe)
+			return
+		}
+		*dst = pl
+	}
+	load(&r.relu2QuantP, ng, "relu2_quant")
+	load(&r.geluTanhQuantP, ng, "gelu_tanh_quant")
+	return lerr
+}
+
+// normBias dispatches LayerNorm (with optional bias) when r.layerNorm is set, else RMSNorm.
+func (r *cudaResident) normBias(src, nrm, bias, qOut, sOut Buffer) error {
+	if r.layerNorm {
+		return r.bLayerNormQuantBiasB(src, nrm, bias, r.hidden, 1, qOut, sOut)
+	}
+	return r.rms(src, nrm, qOut, sOut)
+}
+
+// applyLearnedPos adds wpe[pos] to emb host-side for FeatLearnedPos families (GPT-2, GPTBigCode); no-op otherwise.
+func (r *cudaResident) applyLearnedPos(emb []float32, pos int) []float32 {
+	if !r.learnedPos || r.posEmbed == nil {
+		return emb
+	}
+	if len(r.posBuf) != len(emb) {
+		r.posBuf = make([]float32, len(emb))
+		r.posRow = make([]float32, len(emb))
+	}
+	copy(r.posBuf, emb)
+	r.posEmbed.Row(pos, r.posRow)
+	for i := range r.posBuf {
+		r.posBuf[i] += r.posRow[i]
+	}
+	return r.posBuf
+}
+
 // nonGatedMLP runs a feed-forward-only block: the pre-norm and up GEMV, relu2_quant (squared ReLU and the symmetric int8 quantization the down GEMV reads),
 // and the down GEMV accumulating into x.
 func (r *cudaResident) nonGatedMLP(Ly *cudaLayer) error {
-	nullBias := ArgNull()
-	if e := r.rms(r.x, Ly.preNorm, r.aq, r.aSc); e != nil {
+	return r.nonGatedMLPOf(Ly, Ly.preNorm, Ly.preNormBias, r.x)
+}
+
+func (r *cudaResident) nonGatedMLPOf(Ly *cudaLayer, normW, normBias, x Buffer) error {
+	upBias, downBias := ArgNull(), ArgNull()
+	if Ly.ub != (Buffer{}) {
+		upBias = Arg(Ly.ub)
+	}
+	if Ly.db != (Buffer{}) {
+		downBias = Arg(Ly.db)
+	}
+	if e := r.normBias(x, normW, normBias, r.aq, r.aSc); e != nil {
 		return e
 	}
-	if e := r.doG(Ly.u, r.aq, r.aSc, nullBias, r.uO, 0); e != nil {
+	if e := r.doG(Ly.u, r.aq, r.aSc, upBias, r.uO, 0); e != nil {
 		return e
 	}
-	if e := r.launch(r.relu2QuantP, onecfg(glueQuantThreads, glueQuantThreads*4),
-		Arg(r.uO), gpu.ArgValue(int32(0)), gpu.ArgValue(int32(Ly.ffnI)), Arg(r.dq), Arg(r.dSc), Arg(r.dScr)); e != nil {
-		return e
+	if Ly.walk.FFN.FFN.Act == program.ActGeluTanh {
+		if e := r.launch(r.geluTanhQuantP, onecfg(glueQuantThreads, glueQuantThreads*4),
+			Arg(r.uO), gpu.ArgValue(int32(0)), gpu.ArgValue(int32(Ly.ffnI)), Arg(r.dq), Arg(r.dSc), Arg(r.dScr)); e != nil {
+			return e
+		}
+	} else {
+		if e := r.launch(r.relu2QuantP, onecfg(glueQuantThreads, glueQuantThreads*4),
+			Arg(r.uO), gpu.ArgValue(int32(0)), gpu.ArgValue(int32(Ly.ffnI)), Arg(r.dq), Arg(r.dSc), Arg(r.dScr)); e != nil {
+			return e
+		}
 	}
-	return r.doG(Ly.d, r.dq, r.dSc, nullBias, r.x, 1)
+	return r.doG(Ly.d, r.dq, r.dSc, downBias, x, 1)
 }
 
 // resetMambaState zeroes every Mamba layer's conv window and SSM state, which a fresh sequence must not inherit. No-op without Mamba layers.
@@ -246,8 +310,20 @@ func (r *cudaResident) resetMambaState() error {
 
 // recurrent reports whether the resident carries per-sequence recurrent state (Gated-DeltaNet or Mamba-2) that a KV slot does not hold: the batched
 // decode step, the prefix snapshot and the KV copy decline it, a verify pass runs one token at a time, and a fast-lever prefill is off.
-func (r *cudaResident) recurrent() bool { return r.dnet != nil || r.mamba != nil }
+func (r *cudaResident) recurrent() bool { return r.dnet != nil || r.mamba != nil || r.sconv != nil }
 
 // batchedVerifyOK reports whether ForwardN may run its rows as one weight-stationary pass: batched kernels exist and no recurrent state would have to
 // advance token by token. VerifyPath reports the same answer.
 func (r *cudaResident) batchedVerifyOK() bool { return r.prefillReady && !r.recurrent() }
+
+// mambaState is cudaResident's Mamba-2 mixer and non-gated MLP: parameters, kernels and per-token scratch.
+type mambaState struct {
+	// Mamba-2 mixer and the non-gated MLP (mamba_resident.go): loaded only for Nemotron-H / non-gated MLP families.
+	mamba                                                  *mambaParams
+	mbConvP, mbSSMP, mbGNormP, relu2QuantP, geluTanhQuantP Pipeline
+	mbProj, mbConv, mbY, mbGated, mbGq, mbGSc              Buffer
+	finalNormBias                                          Buffer
+	learnedPos                                             bool
+	posEmbed                                               *linalg.WeightMat
+	posBuf, posRow                                         []float32
+}

@@ -3,6 +3,7 @@ package decoder
 import (
 	"encoding/json"
 	"errors"
+	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"io/fs"
 	"math"
 	"os"
@@ -13,10 +14,9 @@ import (
 // 270M checkpoint is ~340 MB); the test SKIPS cleanly when they're absent,
 // so a fresh checkout stays green — the same convention encoder/ uses.
 //
-// Get the checkpoint + regenerate the golden:
+// Get the checkpoint (the golden's generator, scripts/pin_gemma.py, was removed (git history)):
 //
 //	huggingface-cli download google/gemma-3-270m --local-dir testdata/gemma-3-270m
-//	.venv/bin/python scripts/pin_gemma.py
 const (
 	gemmaModelDir   = "../testdata/gemma-3-270m"
 	gemmaGoldenPath = "../testdata/gemma_golden.json"
@@ -37,7 +37,7 @@ type gemmaTensorGolden struct {
 	SumSq float64 `json:"sum_sq"`
 }
 
-// checksumF64 reproduces pin_gemma.py's reduction exactly: float64 sum and
+// checksumF64 reproduces the golden's reduction exactly: float64 sum and
 // sum-of-squares over the (already widened) f32 values.
 func checksumF64(xs []float32) (sum, sumSq float64) {
 	for _, v := range xs {
@@ -81,8 +81,8 @@ func TestLoadWeights_goldenChecksums(t *testing.T) {
 				t.Fatalf("LoadWeights: %v", err)
 			}
 			defer func() {
-				if w.st != nil { // nil under P13's default: already closed at end of load
-					w.st.Close()
+				if w.ST != nil { // nil under P13's default: already closed at end of load
+					w.ST.Close()
 				}
 			}()
 
@@ -92,7 +92,7 @@ func TestLoadWeights_goldenChecksums(t *testing.T) {
 			assertConfigInt(t, g, "hidden_size", w.Cfg.HiddenDim)
 			assertConfigInt(t, g, "vocab_size", w.Cfg.VocabSize)
 
-			if tc.p13Off && w.st == nil {
+			if tc.p13Off && w.ST == nil {
 				t.Fatal("GOINFER_P13_OFF=1 but the source mapping was released anyway — this arm exists to keep the dtype assertion running, and it just stopped running")
 			}
 			checkSampledChecksums(t, w, g)
@@ -103,7 +103,7 @@ func TestLoadWeights_goldenChecksums(t *testing.T) {
 // checkSampledChecksums verifies the loaded weights reproduce the golden's
 // sampled-tensor shape/dtype/checksums. Shared by the single-file (M1) and
 // sharded (G1) loader tests so both go through the identical bar.
-func checkSampledChecksums(t *testing.T, w *Weights, g *gemmaGolden) {
+func checkSampledChecksums(t *testing.T, w *darch.Weights, g *gemmaGolden) {
 	t.Helper()
 	loaded := map[string][]float32{
 		"model.embed_tokens.weight":              tF32(&w.Embed),
@@ -128,9 +128,9 @@ func checkSampledChecksums(t *testing.T, w *Weights, g *gemmaGolden) {
 		// releases at end of load, so it can only run on the retained arm. Logged
 		// rather than silently passed over: an assertion that stops running looks
 		// exactly like an assertion that passes.
-		if w.st == nil {
+		if w.ST == nil {
 			t.Logf("%s: dtype check skipped — source mapping released (P13); the p13_off arm covers it", name)
-		} else if tn, err := w.st.Tensor(name); err == nil && tn.DType != want.DType {
+		} else if tn, err := w.ST.Tensor(name); err == nil && tn.DType != want.DType {
 			t.Errorf("%s: dtype %q, golden %q", name, tn.DType, want.DType)
 		}
 
@@ -158,7 +158,7 @@ func loadGemmaGolden(t *testing.T) *gemmaGolden {
 	t.Helper()
 	b, err := os.ReadFile(gemmaGoldenPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no golden at %s — regenerate with scripts/pin_gemma.py", gemmaGoldenPath)
+		t.Skipf("no golden at %s — its generator was removed (see git history)", gemmaGoldenPath)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)

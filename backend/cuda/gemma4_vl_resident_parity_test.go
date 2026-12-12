@@ -8,12 +8,13 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/townsendmerino/goinfer/decoder"
 )
 
-// gemma4VLBidirScaledGolden mirrors scripts/pin_gemma4_vl_bidir_scaled.py's image-golden JSON —
+// gemma4VLBidirScaledGolden mirrors testdata/gemma4_vl_bidir_scaled_image_golden.json —
 // only the fields this test needs.
 type gemma4VLBidirScaledGolden struct {
 	InputIDs              []int     `json:"input_ids"`
@@ -42,11 +43,11 @@ func TestGemma4VLResident_bidirParity(t *testing.T) {
 	const dir = "../../testdata/gemma4-vl-bidir-scaled"
 	const goldenPath = "../../testdata/gemma4_vl_bidir_scaled_image_golden.json"
 	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no fixture (%s) — run scripts/pin_gemma4_vl_bidir_scaled.py", dir)
+		t.Skipf("no fixture (%s) — its generator was removed and is in git history", dir)
 	}
 	raw, err := os.ReadFile(goldenPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no golden (%s) — run scripts/pin_gemma4_vl_bidir_scaled.py", goldenPath)
+		t.Skipf("no golden (%s) — restore the committed file; its generator was removed and is in git history", goldenPath)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -56,7 +57,7 @@ func TestGemma4VLResident_bidirParity(t *testing.T) {
 		t.Fatalf("parse golden: %v", err)
 	}
 	if len(g.DecodeContinuationIDs) == 0 {
-		t.Fatal("golden has no decode_continuation_ids — regenerate with scripts/pin_gemma4_vl_bidir_scaled.py")
+		t.Fatal("golden has no decode_continuation_ids — restore the committed file")
 	}
 
 	mc, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4"})
@@ -110,17 +111,17 @@ func TestGemma4VLResident_bidirParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("cuda decode step %d: %v", i, err)
 		}
-		cuda[i] = append([]float32(nil), l...)
+		cuda[i] = slices.Clone(l)
 		l, err = mc4.ForwardForTest(tok, c4)
 		if err != nil {
 			t.Fatalf("cpu int4 decode step %d: %v", i, err)
 		}
-		cpu4[i] = append([]float32(nil), l...)
+		cpu4[i] = slices.Clone(l)
 		l, err = mcF.ForwardForTest(tok, cF)
 		if err != nil {
 			t.Fatalf("cpu f32 decode step %d: %v", i, err)
 		}
-		cpuF[i] = append([]float32(nil), l...)
+		cpuF[i] = slices.Clone(l)
 	}
 
 	byteIdentityCensus(t, "CUDA-resident vs CPU-int4 (both W4A8), bidirectional-block prefill -> decode", cuda, cpu4)

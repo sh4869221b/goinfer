@@ -5,35 +5,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
-
-// TestWantsRow4Fallback_metalOnly pins the exact scope of M-07's row4-skip decision
-// (audit-metal-2026-09-12.md, wantsRow4Fallback's own doc comment has the measurement): false
-// (skip row4) ONLY for the literal backend name "metal" — every other name, including CUDA/
-// WebGPU (unmeasured against this same trade) and empty/unspecified (not a promise of anything,
-// same "stated, never inferred" discipline wantsCanonicalInt4 already applies), keeps row4 as a
-// CPU-fallback safety net.
-func TestWantsRow4Fallback_metalOnly(t *testing.T) {
-	cases := []struct {
-		backendName string
-		want        bool
-	}{
-		{"metal", false},
-		{"cpu", true},
-		{"cuda", true},
-		{"webgpu", true},
-		{"", true},
-		{"nonsense", true},
-	}
-	for _, tc := range cases {
-		if got := wantsRow4Fallback(tc.backendName); got != tc.want {
-			t.Errorf("wantsRow4Fallback(%q) = %v, want %v", tc.backendName, got, tc.want)
-		}
-	}
-}
 
 // TestW4A8Row4_skippedForMetalBackend is the end-to-end wiring proof for M-07 (audit-metal-2026-09-12.md): a
 // Backend:"metal" load must have NO row4 layout on its Q/K/V/gate/up projections (isBatchedProjTensor's five standard
@@ -42,7 +18,7 @@ func TestWantsRow4Fallback_metalOnly(t *testing.T) {
 // family-specific call sites); see TestW4A8Row4_skippedForMetalBackend_MoE for router/expert coverage, which this
 // dense-only fixture doesn't exercise.
 func TestW4A8Row4_skippedForMetalBackend(t *testing.T) {
-	if !linalg.Int4Row4Usable(4, int4GroupSize, int4GroupSize) {
+	if runtime.GOARCH != "arm64" || linalg.PreferredInt4Layout(4, int4GroupSize, int4GroupSize) != linalg.LayoutRow4 {
 		t.Skip("row4 layout is arm64 dotprod only; non-arm64 builds never build row4")
 	}
 	path := prequantGGUF(t)
@@ -129,13 +105,13 @@ func TestW4A8Row4_skippedForMetalBackend(t *testing.T) {
 // both the generic-MoE safetensors path (loadMatQ, buildWeightsFromSafetensors) and gemma4's own
 // (loadGemma4MoE/streamExperts).
 func TestW4A8Row4_skippedForMetalBackend_MoE(t *testing.T) {
-	if !linalg.Int4Row4Usable(4, int4GroupSize, int4GroupSize) {
+	if runtime.GOARCH != "arm64" || linalg.PreferredInt4Layout(4, int4GroupSize, int4GroupSize) != linalg.LayoutRow4 {
 		t.Skip("row4 layout is arm64 dotprod only; non-arm64 builds never build row4")
 	}
 	for _, ckpt := range []string{"testdata/qwen3_5_moe-tiny", "../testdata/gemma4-moe-tiny"} {
 		t.Run(ckpt, func(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(ckpt, "model.safetensors")); errors.Is(err, fs.ErrNotExist) {
-				t.Skipf("no checkpoint at %s (model.safetensors gitignored) — run its scripts/pin_*.py", ckpt)
+				t.Skipf("no checkpoint at %s (model.safetensors gitignored) — build it with its pin script (refforward's docs/anchors.md)", ckpt)
 			}
 			mMetal, err := Load(ckpt, Options{Quant: "int4", Backend: "metal"})
 			if err != nil {
@@ -170,9 +146,9 @@ func TestW4A8Row4_skippedForMetalBackend_MoE(t *testing.T) {
 					if l.SharedExpert.Gate.Rows() > 0 {
 						out = append(out, &l.SharedExpert.Gate, &l.SharedExpert.Up, &l.SharedExpert.Down)
 					}
-					if l.gemma4moe != nil {
-						for e := range l.gemma4moe.expertsGateUp {
-							out = append(out, &l.gemma4moe.expertsGateUp[e], &l.gemma4moe.expertsDown[e])
+					if l.Gemma4MoE != nil {
+						for e := range l.Gemma4MoE.ExpertsGateUp {
+							out = append(out, &l.Gemma4MoE.ExpertsGateUp[e], &l.Gemma4MoE.ExpertsDown[e])
 						}
 					}
 				}

@@ -6,11 +6,13 @@ import (
 	"math"
 	"os"
 	"testing"
+
+	"github.com/townsendmerino/goinfer/internal/vision/imgproc"
 )
 
-// SigLIP2's NaFlex tower (LFM2-VL's) against HF's Siglip2VisionModel (transformers 5.12.0, float32, eager), on a tiny
-// random tower pinned by goinfer scripts/pin_siglip2_naflex_tiny.py (S10, G-S10l-b's tiny half, goinfer
-// ): every LayerNorm randomised, a 4x4 position table, three tiles that grow,
+// SigLIP2's NaFlex tower (LFM2-VL's) against the refforward Siglip2VisionModel golden
+// (GOWORK=off go generate -run refforward ./internal/vision/; fixture builder named in refforward's docs/anchors.md):
+// every LayerNorm randomised, a 4x4 position table, three tiles that grow,
 // shrink and keep it. HF's own patchify is checked byte for byte, each stage at the Pixtral tiny tower's bar. Planted
 // defects, each must miss: the table resized without antialias, the patches flattened channel-major, the post-layernorm
 // dropped. The resizes are checked too: torchvision's uint8 bilinear exactly, F.interpolate's float bilinear to 1e-6.
@@ -42,7 +44,7 @@ func loadNaflexTiny(t *testing.T) (*Siglip2NaFlexEncoder, naflexGolden) {
 	t.Helper()
 	raw, err := os.ReadFile("testdata/siglip2_naflex_golden.json")
 	if err != nil {
-		t.Skipf("no golden: %v", err)
+		t.Fatalf("no golden (%v); run GOWORK=off go generate -run refforward ./internal/vision/", err)
 	}
 	var g naflexGolden
 	if err := json.Unmarshal(raw, &g); err != nil {
@@ -147,7 +149,7 @@ func TestResizeBilinearAA_matchesTorchvision(t *testing.T) {
 		src[i] = uint8(v)
 	}
 	for _, r := range g.Resizes {
-		got := ResizeBilinearAA(src, h, w, r.Size[0], r.Size[1])
+		got := imgproc.ResizeBilinearAA(src, h, w, r.Size[0], r.Size[1])
 		diff := 0
 		for i := range got {
 			if int(got[i]) != r.Out[i] {
@@ -161,7 +163,7 @@ func TestResizeBilinearAA_matchesTorchvision(t *testing.T) {
 	}
 	sh, sw, c := g.FloatSrcSize[0], g.FloatSrcSize[1], g.FloatSrcSize[2]
 	for _, r := range g.Floats {
-		got := ResizeBilinearAAFloat(g.FloatSrc, sh, sw, c, r.Size[0], r.Size[1])
+		got := imgproc.ResizeBilinearAAFloat(g.FloatSrc, sh, sw, c, r.Size[0], r.Size[1])
 		var maxAbs float64
 		for i := range got {
 			maxAbs = math.Max(maxAbs, math.Abs(float64(got[i]-r.Out[i])))

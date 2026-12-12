@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/townsendmerino/goinfer/decoder"
@@ -31,7 +32,7 @@ func TestPrefillNonUniform_bitIdentical(t *testing.T) {
 	t.Setenv("GOINFER_GEMMA4_RESIDENT", "1")
 	const dir = "../../testdata/gemma4-dense-scaled"
 	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no fixture (%s) — run scripts/pin_gemma4_dense_scaled.py", dir)
+		t.Skipf("no fixture (%s) — its generator was removed and is in git history", dir)
 	}
 	mc, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4"})
 	if err != nil {
@@ -95,7 +96,7 @@ func TestPrefillNonUniform_bitIdentical(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sequential Forward(%d): %v", M-1, err)
 	}
-	seq := append([]float32(nil), seqLogits...)
+	seq := slices.Clone(seqLogits)
 
 	rf.Reset()
 	bat, err := rf.PrefillLast(context.Background(), embs, 0)

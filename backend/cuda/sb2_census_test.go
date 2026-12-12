@@ -9,12 +9,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,12 +54,10 @@ func (b *censusBackend) SelfTestEligible() (bool, string) { return false, "admis
 
 func (b *censusBackend) BuildResident(m *decoder.Model) (decoder.ResidentForward, bool, error) {
 	_, _, err := (&cudaBackend{}).buildResident(m, true)
-	var s planOnlySlack
 	ans := "plan returned no answer"
-	switch {
-	case errors.As(err, &s):
+	if s, ok := errors.AsType[planOnlySlack](err); ok {
 		ans = fmt.Sprintf("plan slack=%d", int64(s))
-	case err != nil:
+	} else if err != nil {
 		ans = "decline " + err.Error()
 	}
 	b.mu.Lock()
@@ -675,7 +673,7 @@ func expertVariantFixture(t *testing.T, src string, inter int) string {
 		}
 		names = append(names, k)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	out := map[string]tensor{}
 	var body []byte
 	seed := uint32(1)
@@ -1240,16 +1238,32 @@ func walkDecode(t *testing.T, dir string, steps int) [][]float32 {
 	return out
 }
 
+// walkHasShortConv reports whether dir's CUDA resident has a short-conv layer, which legacyLayer cannot run.
+func walkHasShortConv(t *testing.T, dir string) bool {
+	t.Helper()
+	m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4"})
+	if err != nil {
+		return false
+	}
+	defer m.Close()
+	rf, ok := m.ResidentForwardForTest().(*cudaResident)
+	return ok && slices.ContainsFunc(rf.layers, func(L cudaLayer) bool { return L.mixer == decoder.MixerShortConv })
+}
+
 // walkNamedDeclines are the fixtures the walk's build declines by a registered, named outcome change, which the pre-walk build
 // accepted. It is empty: Olmo Hybrid, declined by OP4cu-c1 until program.CUDA claimed its DeltaNet's two settings, builds again.
 var walkNamedDeclines = map[string]bool{}
 
 // walkEqualsLegacy compares the walk with the pre-walk loop on every fixture and returns how many fixtures ran and how many
-// differed, naming each difference.
-func walkEqualsLegacy(t *testing.T, report func(format string, args ...any)) (ran, differ int) {
+// differed, naming each difference; with stopAtFirst it returns at the first fixture that differs.
+func walkEqualsLegacy(t *testing.T, report func(format string, args ...any), stopAtFirst bool) (ran, differ int) {
 	const steps = 24
 	for _, dir := range walkFixtures(t) {
 		walk := walkDecode(t, dir, steps)
+		if walk != nil && walkHasShortConv(t, dir) {
+			t.Logf("NOT RUN: %s: the pre-walk loop has no short-conv branch, so there is nothing to compare", filepath.Base(dir))
+			continue
+		}
 		var old [][]float32
 		func() { // the pre-walk loop, on a build that skips the walk's build checks, as the pre-walk build did
 			legacyLayerForTest = legacyLayer
@@ -1263,6 +1277,9 @@ func walkEqualsLegacy(t *testing.T, report func(format string, args ...any)) (ra
 		case walk == nil && old != nil:
 			report("%s: the walk's build declined a fixture the pre-walk build accepts", filepath.Base(dir))
 			differ++
+			if stopAtFirst {
+				return ran, differ
+			}
 			continue
 		case walk == nil:
 			t.Logf("NOT RUN: %s: not a CUDA resident at int4", filepath.Base(dir))
@@ -1276,6 +1293,9 @@ func walkEqualsLegacy(t *testing.T, report func(format string, args ...any)) (ra
 				break
 			}
 		}
+		if stopAtFirst && differ > 0 {
+			return ran, differ
+		}
 	}
 	return ran, differ
 }
@@ -1284,7 +1304,7 @@ func walkEqualsLegacy(t *testing.T, report func(format string, args ...any)) (ra
 // fixture that builds a CUDA resident at int4, 24 greedy decode positions on the walk equal the pre-walk loop's bit for bit.
 func TestWalk_equalsLegacy(t *testing.T) {
 	requireDeviceAndFixture(t, "../../testdata/llama-tiny")
-	ran, differ := walkEqualsLegacy(t, t.Errorf)
+	ran, differ := walkEqualsLegacy(t, t.Errorf, false)
 	if ran < 10 {
 		t.Fatalf("only %d fixtures ran on CUDA: a comparison over few fixtures proves little", ran)
 	}
@@ -1312,8 +1332,8 @@ func TestWalk_plantsGoRed(t *testing.T) {
 	}{{"attnGap dropped", walkPlantDropGap}, {"outFFN before attnGap", walkPlantSwap}, {"outFFN reads qDim-1", walkPlantQDimMinus1}} {
 		t.Run(c.name, func(t *testing.T) {
 			setWalkPlantForTest(t, c.plant)
-			ran, differ := walkEqualsLegacy(t, t.Logf)
-			t.Logf("plant %q: %d of %d fixtures differ", c.name, differ, ran)
+			ran, differ := walkEqualsLegacy(t, t.Logf, true)
+			t.Logf("plant %q: %d of %d fixtures differ (it stops at the first)", c.name, differ, ran)
 			if differ == 0 {
 				t.Errorf("plant %q: no fixture differs", c.name)
 			}
@@ -1427,7 +1447,7 @@ func b26Load() float64 {
 
 func b26AvailMB() int64 {
 	b, _ := os.ReadFile("/proc/meminfo")
-	for _, ln := range strings.Split(string(b), "\n") {
+	for ln := range strings.SplitSeq(string(b), "\n") {
 		if f := strings.Fields(ln); len(f) >= 2 && f[0] == "MemAvailable:" {
 			kb, _ := strconv.ParseInt(f[1], 10, 64)
 			return kb >> 10
@@ -1694,9 +1714,15 @@ func fmtRatios(v []float64) string {
 // cudaTableHasSteps reports whether s has a step for every operation of ops (program.Support.HasStep: the kinds and FFN forms,
 // not the parameters), naming the first it lacks.
 func cudaTableHasSteps(s *program.Support, ops []program.Op) error {
+	nonAttnMixer := slices.ContainsFunc(ops, func(o program.Op) bool {
+		return o.Kind == program.OpMamba2 || o.Kind == program.OpMLA
+	})
 	for i := range ops {
 		if !s.HasStep(&ops[i]) {
 			return fmt.Errorf("operation %d (%v, FFN form %v)", i, ops[i].Kind, ops[i].FFN.Form)
+		}
+		if nonAttnMixer && ops[i].Kind == program.OpNorm && ops[i].Norm.Slot == program.SlotPostAttn {
+			return fmt.Errorf("operation %d (post-attn norm on non-attention mixer)", i)
 		}
 	}
 	return nil
@@ -1708,7 +1734,7 @@ func cudaOpLayer(o program.Op) []program.Op {
 	norm := program.Op{Kind: program.OpNorm, Norm: program.NormParams{Slot: program.SlotPreAttn, Form: program.NormRMS}}
 	res := program.Op{Kind: program.OpResidual}
 	switch o.Kind {
-	case program.OpGemma4MoE, program.OpPLE, program.OpLayerScale:
+	case program.OpGemma4MoE, program.OpPLE, program.OpLayerScale, program.OpInkling2:
 		return []program.Op{o}
 	case program.OpProjQKV, program.OpProjO, program.OpAttention:
 		o = program.Op{Kind: program.OpAttention}
@@ -1759,7 +1785,7 @@ func TestCUDATable_equalsTheWalker(t *testing.T) {
 		m.Close()
 	}
 	var cases []program.Op
-	for k := program.OpNorm; k <= program.OpLayerScale+1; k++ {
+	for k := program.OpNorm; k <= program.OpInkling2+1; k++ {
 		if k != program.OpFFN && k != program.OpNorm && k != program.OpResidual {
 			cases = append(cases, program.Op{Kind: k})
 		}
@@ -1811,9 +1837,7 @@ func TestCUDAStep_tableEqualsTheFlagList(t *testing.T) {
 		p := *program.CUDAStep
 		p.Kinds = slices.Clone(program.CUDAStep.Kinds)
 		p.FFN = map[program.FFNForm][]program.ActKind{}
-		for f, acts := range program.CUDAStep.FFN {
-			p.FFN[f] = acts
-		}
+		maps.Copy(p.FFN, program.CUDAStep.FFN)
 		edit(&p)
 		return &p
 	}
@@ -1861,7 +1885,10 @@ func TestCUDAStep_tableEqualsTheFlagList(t *testing.T) {
 		}
 		built++
 		gptOss = gptOss || dir == gptOssTiny
-		excluded := r.moe || r.gemma4Moe || r.isMLA || r.recurrent()
+		// The step's table also excludes a short-conv mixer and a separate attention output gate, which the former flag list
+		// predates; the oracle names them beside it.
+		later := slices.ContainsFunc(r.layers, func(L cudaLayer) bool { return L.mixer == decoder.MixerShortConv || L.attnGate.N > 0 })
+		excluded := r.moe || r.gemma4Moe || r.isMLA || r.recurrent() || later
 		table := program.CUDAStep.Check(r.prog) == nil
 		if table == excluded {
 			t.Errorf("%s: the step's table admits %v, the former flag list excluded %v", filepath.Base(dir), table, excluded)
@@ -2160,7 +2187,7 @@ func cudaMemGaps(t testing.TB) []memgate.Gap {
 		t.Fatal(err)
 	}
 	var gaps []memgate.Gap
-	for _, l := range strings.Split(string(b), "\n") {
+	for l := range strings.SplitSeq(string(b), "\n") {
 		if l == "" {
 			continue
 		}
@@ -2667,7 +2694,7 @@ func TestMemGate_cuda(t *testing.T) {
 	}
 	g.Finish(t)
 	if *cudaGateRowsUpdate {
-		sort.Strings(builtRows)
+		slices.Sort(builtRows)
 		if err := os.WriteFile(cudaGateRowsPath, []byte(strings.Join(builtRows, "\n")+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}

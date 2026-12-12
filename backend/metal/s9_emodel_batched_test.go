@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/townsendmerino/goinfer/chat"
@@ -28,11 +29,11 @@ import (
 func TestS9EModelBatched_tiny(t *testing.T) {
 	const steps, bar = 8, 0.975
 	if _, err := os.Stat(eModelDir); err != nil {
-		t.Skipf("no fixture (%s) — run scripts/pin_gemma4_emodel_tiny.py", eModelDir)
+		t.Skipf("no fixture (%s) — its generator was removed and is in git history", eModelDir)
 	}
 	raw, err := os.ReadFile(eModelGolden)
 	if err != nil {
-		t.Skipf("no golden (%v) — run scripts/pin_gemma4_emodel_tiny.py", err)
+		t.Skipf("no golden (%v) — go generate -run refforward ./decoder/", err)
 	}
 	var g struct {
 		PromptIDs []int `json:"prompt_ids"`
@@ -42,7 +43,7 @@ func TestS9EModelBatched_tiny(t *testing.T) {
 	}
 	m, err := decoder.Load(eModelDir, decoder.Options{Backend: "metal", Quant: "int4", ResidentContext: 256})
 	if err != nil {
-		t.Fatalf("load: %v (the fixture is per-machine: scripts/pin_gemma4_emodel_tiny.py)", err)
+		t.Fatalf("load: %v (the fixture is per-machine; its generator was removed and is in git history)", err)
 	}
 	defer m.Close()
 	a, ok := m.ResidentForwardForTest().(*metalResident)
@@ -71,7 +72,7 @@ func TestS9EModelBatched_tiny(t *testing.T) {
 			rows[i] = m.EmbedResidentForTest(id)
 		}
 		decode := func(first []float32, forced []int) ([][]float32, []int) {
-			out, toks := [][]float32{append([]float32(nil), first...)}, []int{argmaxF(first)}
+			out, toks := [][]float32{slices.Clone(first)}, []int{argmaxF(first)}
 			for k := range steps {
 				tok := toks[k]
 				if forced != nil {
@@ -81,7 +82,7 @@ func TestS9EModelBatched_tiny(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				out = append(out, append([]float32(nil), lg...))
+				out = append(out, slices.Clone(lg))
 				toks = append(toks, argmaxF(lg))
 			}
 			return out, toks
@@ -183,7 +184,7 @@ func TestS9EModelBatched_realE2B(t *testing.T) {
 		n := np + g3NewTokens
 		// The CPU reference: its free run, and its logits at every position from the last prompt row on.
 		cc := m.NewCache(n)
-		cpuSeq := append([]int(nil), ids...)
+		cpuSeq := slices.Clone(ids)
 		cpuL := map[int][]float32{}
 		for i := 0; i < n-1; i++ {
 			l, err := m.ForwardForTest(cpuSeq[i], cc)
@@ -191,7 +192,7 @@ func TestS9EModelBatched_realE2B(t *testing.T) {
 				t.Fatal(err)
 			}
 			if i >= np-1 {
-				cpuL[i] = append([]float32(nil), l...)
+				cpuL[i] = slices.Clone(l)
 				cpuSeq = append(cpuSeq, argmaxF(l))
 			}
 		}
@@ -203,7 +204,7 @@ func TestS9EModelBatched_realE2B(t *testing.T) {
 			prefill := func() []float32 {
 				a.Reset()
 				if arm == 0 {
-					lg := append([]float32(nil), a.r.prefillEModel(rows, 0, true)...)
+					lg := slices.Clone(a.r.prefillEModel(rows, 0, true))
 					if err := a.r.takeExecErr(); err != nil {
 						t.Fatal(err)
 					}
@@ -217,7 +218,7 @@ func TestS9EModelBatched_realE2B(t *testing.T) {
 			}
 			// Free run.
 			l := prefill()
-			gpuSeq := append(append([]int(nil), ids...), argmaxF(l))
+			gpuSeq := append(slices.Clone(ids), argmaxF(l))
 			for i := np; i < n-1; i++ {
 				lg, err := a.Forward(m.EmbedResidentForTest(gpuSeq[i]), i)
 				if err != nil {

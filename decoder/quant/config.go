@@ -11,7 +11,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/townsendmerino/aikit/embed"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 )
 
 // Reconstructor dequantizes a named 2-D [out, in] weight tensor from a safetensors
@@ -21,7 +21,7 @@ type Reconstructor interface {
 	Method() string
 	// ReconstructMat2D reads and dequantizes name from st into a freshly allocated
 	// [out, in] row-major float32 slice.
-	ReconstructMat2D(st *embed.SafetensorsFile, name string, out, in int) ([]float32, error)
+	ReconstructMat2D(st *safetensors.SafetensorsFile, name string, out, in int) ([]float32, error)
 }
 
 // RowStreamReconstructor is an optional extension of Reconstructor for formats
@@ -30,7 +30,7 @@ type Reconstructor interface {
 // embedding tables during transcode).
 type RowStreamReconstructor interface {
 	Reconstructor
-	RowReader2D(st *embed.SafetensorsFile, name string, out, in int) (func(r int, dst []float32) error, error)
+	RowReader2D(st *safetensors.SafetensorsFile, name string, out, in int) (func(r int, dst []float32) error, error)
 }
 
 // Config is the resolved quantization_config (or MLX top-level quantization) for
@@ -78,7 +78,7 @@ const (
 // ClassifyTensor inspects name and its companion scale tensor in st to classify
 // whether the tensor is MLX (U32 + .scales), NVIDIA ModelOpt NVFP4 (U8 + .weight_scale),
 // or a plain floating-point tensor (FormatNone).
-func ClassifyTensor(st *embed.SafetensorsFile, name string) TensorFormat {
+func ClassifyTensor(st *safetensors.SafetensorsFile, name string) TensorFormat {
 	prefix, ok := strings.CutSuffix(name, ".weight")
 	if !ok {
 		return FormatNone
@@ -103,7 +103,7 @@ func ClassifyTensor(st *embed.SafetensorsFile, name string) TensorFormat {
 // ForTensor returns the Reconstructor for name in st: the checkpoint-level
 // Reconstructor when qc is non-nil, else a per-tensor Reconstructor when
 // ClassifyTensor detects MLX or NVFP4 packing, else nil for unquantized tensors.
-func ForTensor(st *embed.SafetensorsFile, qc *Config, name string) Reconstructor {
+func ForTensor(st *safetensors.SafetensorsFile, qc *Config, name string) Reconstructor {
 	if qc != nil {
 		return qc.Reconstructor()
 	}
@@ -122,7 +122,7 @@ func ForTensor(st *embed.SafetensorsFile, qc *Config, name string) Reconstructor
 // when unquantized. fresh reports whether the returned slice is freshly allocated
 // (true for every reconstructed tensor; false when st.TensorF32 may alias an
 // on-disk F32 mapping).
-func ReconstructMat2D(st *embed.SafetensorsFile, qc *Config, name string, out, in int) (data []float32, fresh bool, err error) {
+func ReconstructMat2D(st *safetensors.SafetensorsFile, qc *Config, name string, out, in int) (data []float32, fresh bool, err error) {
 	if r := ForTensor(st, qc, name); r != nil {
 		data, err = r.ReconstructMat2D(st, name, out, in)
 		return data, true, err
@@ -161,9 +161,11 @@ func ParseConfig(raw json.RawMessage) (*Config, error) {
 		// checkpoint_format distinguishes GPTQModel's v2 export (zero-points without the v1 "+1" bias) from v1; ParseConfig
 		// refuses v2.
 		CheckpointFormat string `json:"checkpoint_format"`
-		Fmt              string `json:"fmt"`               // fp8: "e4m3" | "e5m2"
-		WeightBlock      []int  `json:"weight_block_size"` // fp8: [blockR, blockC]
-		ConfigGroups     map[string]struct {
+		// version is AutoAWQ's packing layout: "gemm" (or absent) is the one AWQReconstruct reads.
+		Version      string `json:"version"`
+		Fmt          string `json:"fmt"`               // fp8: "e4m3" | "e5m2"
+		WeightBlock  []int  `json:"weight_block_size"` // fp8: [blockR, blockC]
+		ConfigGroups map[string]struct {
 			Weights struct {
 				NumBits   int    `json:"num_bits"`
 				Type      string `json:"type"`
@@ -255,6 +257,12 @@ func ParseConfig(raw json.RawMessage) (*Config, error) {
 			"(have: gptq / v1). This loader adds the v1 +1 zero-point bias unconditionally, so a "+
 			"%s checkpoint would load one scale step low on EVERY weight without erroring",
 			obj.CheckpointFormat, obj.CheckpointFormat)
+	}
+	// Only the GEMM layout (named, or the default when absent) is read. Another layout can hold the same number of words
+	// (GEMV packs along the input dimension where GEMM packs along the output), so the reconstructor's length checks
+	// cannot tell them apart: refuse every other version by name rather than load finite, wrong weights.
+	if v := strings.ToLower(obj.Version); obj.QuantMethod == "awq" && v != "" && v != "gemm" {
+		return nil, fmt.Errorf("quantization_config(awq): version %q unsupported (have: gemm); its qweight layout may differ", obj.Version)
 	}
 	sym := true
 	if obj.Sym != nil {

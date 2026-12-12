@@ -8,7 +8,7 @@
 //     own template through chat.Detect (as serve does), an explicit system message, the image block first
 //     (multimodal.Lfm2VLImageBlock spliced as serve does).
 //
-//  2. scripts/pin_lfm2vl_real.py reads it and writes HF's logits (<out>/hf_last_logits.f32, golden.json's "c"), and
+//  2. scripts/pin_lfm2vl_real.py (removed; git history) reads it and writes HF's logits (<out>/hf_last_logits.f32, golden.json's "c"), and
 //     records whether HF's own chat template and processor give the same ids.
 //
 //  3. GOINFER_S10L_STEP=compare runs goinfer end to end (its own preprocessing, aikit's tower per tile, the projector, the
@@ -29,6 +29,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -193,7 +194,7 @@ func TestLfm2VLFull(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	hidden := m.w.arch.HiddenDim
+	hidden := m.w.Arch.HiddenDim
 	var feats []float32
 	for _, f := range tileFeats {
 		feats = append(feats, f...)
@@ -250,7 +251,7 @@ func TestLfm2VLFull(t *testing.T) {
 	}
 	colMajor = append(colMajor, tileFeats[nTiles]...)
 	// Planted (2): the thumbnail's features first, then the tiles', filling the same spans.
-	thumbFirst := append(append([]float32(nil), tileFeats[nTiles]...), feats[:len(feats)-len(tileFeats[nTiles])]...)
+	thumbFirst := append(slices.Clone(tileFeats[nTiles]), feats[:len(feats)-len(tileFeats[nTiles])]...)
 	// Planted (3): features also over each tile's marker (the position before its run), a run's first row repeated there.
 	var feats3 []float32
 	var spans3 []ImageSpan

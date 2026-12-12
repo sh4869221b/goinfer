@@ -1,10 +1,12 @@
 package pull
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"path/filepath"
-	"sort"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -72,11 +74,8 @@ func CacheEntries() ([]CacheEntry, error) {
 			out = append(out, repoEntries(o.Name()+"/"+r.Name(), dir)...)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Repo != out[j].Repo {
-			return out[i].Repo < out[j].Repo
-		}
-		return out[i].Path < out[j].Path
+	slices.SortFunc(out, func(a, b CacheEntry) int {
+		return cmp.Or(cmp.Compare(a.Repo, b.Repo), cmp.Compare(a.Path, b.Path))
 	})
 	return out, nil
 }
@@ -188,8 +187,8 @@ func repoEntries(repo, dir string) []CacheEntry {
 				out = append(out, CacheEntry{Repo: repo, Path: filepath.Join(dir, final), Kind: "gguf", Bytes: size})
 			}
 		case strings.HasSuffix(lower, ".gguf"):
-			if m := shardSuffix.FindStringSubmatch(lower); m != nil {
-				key := name[:len(m[1])] + "-of-" + m[3]
+			if m := shardSuffixFold.FindStringSubmatch(name); m != nil {
+				key := m[1] + "-of-" + m[3]
 				sets[key] = append(sets[key], name)
 				continue
 			}
@@ -197,14 +196,14 @@ func repoEntries(repo, dir string) []CacheEntry {
 		}
 	}
 	for _, shards := range sets {
-		sort.Strings(shards)
-		m := shardSuffix.FindStringSubmatch(strings.ToLower(shards[0]))
-		n, _ := strconv.Atoi(m[3]) // five digits, matched by shardSuffix
+		slices.Sort(shards)
+		m := shardSuffixFold.FindStringSubmatch(shards[0])
+		n, _ := strconv.Atoi(m[3]) // five digits, matched by shardSuffixFold
 		var bytes int64
 		for _, s := range shards {
 			bytes += sizes[s]
 		}
-		first := shards[0][:len(m[1])] + "-00001-of-" + m[3] + filepath.Ext(shards[0])
+		first := m[1] + "-00001-of-" + m[3] + filepath.Ext(shards[0])
 		e := CacheEntry{Repo: repo, Path: filepath.Join(dir, first), Kind: "split", Bytes: bytes, Shards: n, Complete: len(shards) == n && shards[0] == first}
 		if e.Complete {
 			e.Sidecars = sidecarsFor(first)
@@ -213,6 +212,11 @@ func repoEntries(repo, dir string) []CacheEntry {
 	}
 	return out
 }
+
+// shardSuffixFold is shardSuffix matched case-insensitively on the name as written. Its submatches are substrings of
+// that name, so they can be spliced back into it; lowercasing first does not allow that, because strings.ToLower can
+// change a name's byte length.
+var shardSuffixFold = regexp.MustCompile(`(?i)` + shardSuffix.String())
 
 // dirBytes is the size of every regular file under dir.
 func dirBytes(dir string) int64 {

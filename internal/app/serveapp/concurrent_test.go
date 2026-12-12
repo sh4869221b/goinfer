@@ -2,6 +2,8 @@ package serveapp
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/runtime/giw"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
 
@@ -28,13 +31,11 @@ func TestAdmission_capN(t *testing.T) {
 	order := make(chan int, 2)
 	var wg sync.WaitGroup
 	for i := 1; i <= 2; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+		wg.Go(func() {
 			if a.enter(ctx, admissionRecord{}) {
 				order <- i
 			}
-		}(i)
+		})
 		time.Sleep(20 * time.Millisecond) // waiter 1 queues before waiter 2
 	}
 	select {
@@ -76,27 +77,27 @@ func TestSessionLRU_checkout(t *testing.T) {
 		}
 	}
 	a := []int{1, 4, 2, 7, 3}
-	s1 := l.acquire(a)
+	s1 := l.Acquire(a)
 	commit(s1, a)
 	// s1 is still checked out: a continuation of the same conversation must NOT get it
-	s2 := l.acquire(append(slices.Clone(s1.Tokens()), 5))
+	s2 := l.Acquire(append(slices.Clone(s1.Tokens()), 5))
 	if s2 == s1 {
 		t.Fatal("acquire handed out a session another generation holds")
 	}
 	// both resident sessions busy and the LRU full: a transient session, never one of them
-	s3 := l.acquire([]int{9, 9, 9})
-	if s3 == s1 || s3 == s2 || slices.Contains(l.order, s3) {
+	s3 := l.Acquire([]int{9, 9, 9})
+	if s3 == s1 || s3 == s2 || slices.Contains(l.Order(), s3) {
 		t.Fatal("with every session busy, acquire must serve a transient session outside the LRU")
 	}
-	l.checkin(s3)
-	if len(l.order) != 2 {
-		t.Fatalf("a transient session joined the LRU: %d sessions", len(l.order))
+	l.Checkin(s3)
+	if len(l.Order()) != 2 {
+		t.Fatalf("a transient session joined the LRU: %d sessions", len(l.Order()))
 	}
 	// save skips a busy session
 	dir := t.TempDir()
 	commit(s2, append(slices.Clone(s1.Tokens()), 5))
-	l.checkin(s2)
-	if err := l.save(dir); err != nil {
+	l.Checkin(s2)
+	if err := l.Save(dir); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "session-*"))
@@ -104,9 +105,9 @@ func TestSessionLRU_checkout(t *testing.T) {
 		t.Errorf("save wrote %d snapshots with one session busy, want 1 (the idle one)", len(files))
 	}
 	// once checked in, the conversation's own session is reused
-	l.checkin(s1)
+	l.Checkin(s1)
 	cont := append(slices.Clone(s1.Tokens()), 6)
-	if got := l.acquire(cont); got != s1 {
+	if got := l.Acquire(cont); got != s1 {
 		t.Error("after checkin, the continuation did not reuse its own session")
 	}
 }
@@ -131,7 +132,7 @@ func TestServe_maxConcurrentMatchesAlone(t *testing.T) {
 	}
 	const nConv, turns, maxTok = 4, 3, 24
 	newLM := func(concurrent int) *loadedModel {
-		lm := &loadedModel{tk: tk, model: m, name: "m", fp: "fp", sessions: newSessionLRU(m, 4, 0, "fp")}
+		lm := &loadedModel{modelIdentity: modelIdentity{tk: tk, model: m, name: "m", fp: "fp"}, modelConcurrency: modelConcurrency{sessions: newSessionLRU(m, 4, 0, "fp")}}
 		lm.setConcurrency(config{maxConcurrent: concurrent, kvSessions: 4})
 		return lm
 	}
@@ -173,8 +174,7 @@ func TestServe_maxConcurrentMatchesAlone(t *testing.T) {
 	together := make([][]turn, nConv)
 	var wg sync.WaitGroup
 	for c := range nConv {
-		wg.Add(1)
-		go func(c int) { defer wg.Done(); together[c] = conv(lm, c) }(c)
+		wg.Go(func() { together[c] = conv(lm, c) })
 	}
 	wg.Wait()
 	for c := range nConv {
@@ -228,12 +228,128 @@ func TestSetConcurrency_reportsTheDecidedValue(t *testing.T) {
 	if !m.CPUConcurrentSafe() {
 		t.Skip("synthetic base is not CPU-concurrent-safe")
 	}
-	lm := &loadedModel{model: m, name: "m", fp: "fp", sessions: newSessionLRU(m, 4, 0, "fp")}
+	lm := &loadedModel{modelIdentity: modelIdentity{model: m, name: "m", fp: "fp"}, modelConcurrency: modelConcurrency{sessions: newSessionLRU(m, 4, 0, "fp")}}
 	line := lm.setConcurrency(config{maxConcurrent: 4, kvSessions: 4})
 	if lm.concurrent != 4 || !strings.Contains(line, "4 generations at once") {
 		t.Errorf("setConcurrency decided %d and reported %q", lm.concurrent, line)
 	}
 	if line := lm.setConcurrency(config{maxConcurrent: 1, kvSessions: 4}); lm.concurrent != 1 || line != "" {
 		t.Errorf("-max-concurrent 1: decided %d, reported %q (want 1 and nothing)", lm.concurrent, line)
+	}
+}
+
+// buildStreamableGIW writes a synthetic Llama (experts 0) or Mixtral checkpoint whose int8 projections are 64 KB, so a
+// --stream-weights load of it builds a pager, and returns it as a .giw.
+func buildStreamableGIW(t *testing.T, layers, experts int) string {
+	t.Helper()
+	const hidden, heads, headDim, inter, vocab = 128, 4, 32, 512, 64
+	q := heads * headDim
+	dir := t.TempDir()
+	arch, moe := `"model_type":"llama"`, ""
+	if experts > 0 {
+		arch = `"model_type":"mixtral"`
+		moe = fmt.Sprintf(`"num_local_experts":%d,"num_experts_per_tok":2,`, experts)
+	}
+	cfg := fmt.Sprintf(`{%s,%s"vocab_size":%d,"hidden_size":%d,"num_hidden_layers":%d,"num_attention_heads":%d,
+		"num_key_value_heads":%d,"head_dim":%d,"intermediate_size":%d,"max_position_embeddings":128,"rms_norm_eps":1e-6,
+		"rope_theta":10000}`, arch, moe, vocab, hidden, layers, heads, heads, headDim, inter)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts, shapes := map[string][]float32{}, map[string][]int{}
+	seed := 0
+	add := func(name string, shape ...int) {
+		seed++
+		d := make([]float32, prod(shape))
+		for i := range d {
+			h := uint32((i+1)*2654435761 + seed*40503)
+			d[i] = float32(int32(h)) / float32(1<<31) * 0.1
+		}
+		ts[name], shapes[name] = d, shape
+	}
+	add("model.embed_tokens.weight", vocab, hidden)
+	add("model.norm.weight", hidden)
+	add("lm_head.weight", vocab, hidden)
+	for l := range layers {
+		p := fmt.Sprintf("model.layers.%d", l)
+		add(p+".self_attn.q_proj.weight", q, hidden)
+		add(p+".self_attn.k_proj.weight", q, hidden)
+		add(p+".self_attn.v_proj.weight", q, hidden)
+		add(p+".self_attn.o_proj.weight", hidden, q)
+		add(p+".input_layernorm.weight", hidden)
+		add(p+".post_attention_layernorm.weight", hidden)
+		if experts == 0 {
+			add(p+".mlp.gate_proj.weight", inter, hidden)
+			add(p+".mlp.up_proj.weight", inter, hidden)
+			add(p+".mlp.down_proj.weight", hidden, inter)
+			continue
+		}
+		add(p+".block_sparse_moe.gate.weight", experts, hidden)
+		for e := range experts {
+			ep := fmt.Sprintf("%s.block_sparse_moe.experts.%d.", p, e)
+			add(ep+"w1.weight", inter, hidden)
+			add(ep+"w3.weight", inter, hidden)
+			add(ep+"w2.weight", hidden, inter)
+		}
+	}
+	writeST(t, filepath.Join(dir, "model.safetensors"), ts, shapes)
+	m, err := decoder.Load(dir, decoder.Options{Backend: "cpu", Quant: "int8"})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	blob, err := decoder.SerializeWeightsForTarget(m.Weights(), "streamed-concurrency", decoder.GIWTargetForBackend("cpu"))
+	m.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "model.giw")
+	if err := os.WriteFile(out, giw.Write(blob, nil), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestSetConcurrency_streamedModels: serve runs -max-concurrent generations, capped by -kv-sessions, of a model that
+// streams its weights through either expert pager mode or the dense layer pager.
+func TestSetConcurrency_streamedModels(t *testing.T) {
+	moe, dense := buildStreamableGIW(t, 2, 4), buildStreamableGIW(t, 8, 0)
+	for _, c := range []struct {
+		name  string
+		path  string
+		opts  decoder.Options
+		want  int
+		pager string // what the load logs when it builds the pager
+	}{
+		{"expert pager mmap", moe, decoder.Options{MoEPager: "mmap"}, 4, "expert paging (mmap)"},
+		{"expert pager pool", moe, decoder.Options{MoEPager: "pool"}, 4, "expert paging (pread)"},
+		{"layer pager", dense, decoder.Options{}, 4, "dense weight streaming"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			opts := c.opts
+			opts.Backend, opts.StreamWeights, opts.WeightCacheBytes, opts.AcceptSlowMoE = "cpu", true, 1, true
+			var log strings.Builder
+			decoder.SetLogger(slog.New(slog.NewTextHandler(&log, nil)))
+			m, err := decoder.Load(c.path, opts)
+			decoder.SetLogger(nil)
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			defer m.Close()
+			if !strings.Contains(log.String(), c.pager) || m.ResidentActive() {
+				t.Fatalf("the load built no %q pager on the CPU; it logged:\n%s", c.pager, log.String())
+			}
+			lm := &loadedModel{modelIdentity: modelIdentity{model: m, name: "m", fp: "fp"},
+				modelConcurrency: modelConcurrency{sessions: newSessionLRU(m, 4, 0, "fp")}}
+			line := lm.setConcurrency(config{maxConcurrent: 4, kvSessions: 4})
+			if lm.concurrent != c.want {
+				t.Fatalf("setConcurrency decided %d, want %d (line %q)", lm.concurrent, c.want, line)
+			}
+			if !strings.Contains(line, fmt.Sprintf("%d generations at once", c.want)) {
+				t.Errorf("concurrency line %q does not report %d generations", line, c.want)
+			}
+			if line := lm.setConcurrency(config{maxConcurrent: 4, kvSessions: 2}); lm.concurrent != 2 {
+				t.Errorf("-kv-sessions 2: decided %d, want 2 (line %q)", lm.concurrent, line)
+			}
+		})
 	}
 }

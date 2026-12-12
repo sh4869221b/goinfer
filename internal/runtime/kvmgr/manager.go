@@ -1,6 +1,9 @@
 package kvmgr
 
-import "errors"
+import (
+	"errors"
+	"slices"
+)
 
 // ErrNoBlocks is returned when a sequence needs a block and none is free or evictable.
 var ErrNoBlocks = errors.New("kvmgr: no free block, and none cached to evict")
@@ -66,6 +69,10 @@ type Seq struct {
 	// ckptKey is its key, (chain hash at ckpt, ckpt) as the task doc's §5.7 keys a checkpoint store.
 	ckpt    int
 	ckptKey Hash
+	// ckptSeed is the logits of the row at ckpt-1, kept beside a checkpoint saved at the end of a prompt: a request equal to the
+	// tokens through ckpt restores the state and starts decode from them with nothing to prefill (scoreRecurrentTokens). nil for
+	// none. The caller must not modify it.
+	ckptSeed []float32
 }
 
 // Len is the number of positions the sequence holds.
@@ -85,6 +92,9 @@ func (s *Seq) Root() Root { return s.root }
 
 // Checkpoint is the position of the sequence's recurrent checkpoint and its key; position 0 when it has none.
 func (s *Seq) Checkpoint() (int, Hash) { return s.ckpt, s.ckptKey }
+
+// CheckpointSeed is the logits kept beside the sequence's checkpoint (Slots.SetCheckpoint), nil for none. The caller must not modify it.
+func (s *Seq) CheckpointSeed() []float32 { return s.ckptSeed }
 
 // Table is the sequence's blocks in logical order. The caller must not modify it.
 func (s *Seq) Table() []int32 { return s.table }
@@ -287,7 +297,7 @@ func (m *Manager) Admit(root Root, tokens []int, images []ImageSpan, cold []Clas
 	}
 	hit := len(ids) * BlockRows
 	s.table, s.hashes = ids, hashes
-	s.tokens = append([]int(nil), tokens[:hit]...)
+	s.tokens = slices.Clone(tokens[:hit])
 	for _, sp := range images {
 		if sp.end() <= hit {
 			s.images = append(s.images, sp)
@@ -403,8 +413,8 @@ func (s *Seq) dropBlock(i int) {
 func (s *Seq) Fork() (*Seq, []Copy, error) {
 	m := s.m
 	t := &Seq{m: m, root: s.root, rootHash: s.rootHash, pinned: true, slot: -1,
-		tokens: append([]int(nil), s.tokens...), images: append([]ImageSpan(nil), s.images...),
-		classes: append([]ClassRun(nil), s.classes...), hashes: append([]Hash(nil), s.hashes...)}
+		tokens: slices.Clone(s.tokens), images: slices.Clone(s.images),
+		classes: slices.Clone(s.classes), hashes: slices.Clone(s.hashes)}
 	var copies []Copy
 	for i, id := range s.table {
 		if i < len(s.hashes) {
@@ -430,7 +440,7 @@ func (s *Seq) Release() {
 	if s.released {
 		return
 	}
-	for i := len(s.table) - 1; i >= 0; i-- {
+	for i := range slices.Backward(s.table) {
 		s.dropBlock(i)
 	}
 	s.table, s.hashes, s.released = nil, nil, true

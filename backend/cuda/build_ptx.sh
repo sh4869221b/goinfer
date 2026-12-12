@@ -75,17 +75,27 @@ exec 9>"$STAGE/../lock"
 flock 9
 find "$STAGE" -maxdepth 1 -type f \( -name '*.cu' -o -name '*.cuh' \) -delete
 find "$STAGE/out" -maxdepth 1 -type f -name '*.ptx' -delete
-cp ./*.cu ./*.cuh nvrtc_compile.py "$STAGE"/
+cp ./*.cu ./*.cuh "$STAGE"/
+NVRTC_BIN="${NVRTC_COMPILE_BIN:-$STAGE/nvrtc-compile}"
+if [ -z "${NVRTC_COMPILE_BIN:-}" ]; then
+	go build -o "$NVRTC_BIN" ./cmd/nvrtc-compile
+fi
 nvrtc() {
 	(cd "$STAGE" && LD_LIBRARY_PATH="$NVRTC_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-		NVRTC_SO="$NVRTC_LIB/libnvrtc.so.12" python3 nvrtc_compile.py "$@")
+		NVRTC_SO="$NVRTC_LIB/libnvrtc.so.12" "$NVRTC_BIN" "$@")
 }
 
 mkdir -p testdata
 for k in "${targets[@]}"; do
 	src="./${k%.cu}.cu"
 	[ -f "$src" ] || { echo "build_ptx: no such kernel source: $src" >&2; exit 1; }
-	nvrtc "$src" "out/${k%.cu}.ptx" "$ARCH" "$CUDA_INC"
+	# A kernel that needs a newer PTX target than the directory's builds at it alone; the resident loads it only where the device can
+	# run it (an older device's JIT refuses the module) and keeps the compute_75 kernel it replaces.
+	karch="$ARCH"
+	case "${k%.cu}" in
+	gemm_w4a8_tc80) karch=compute_80 ;; # mma.sync m16n8k32 s8
+	esac
+	nvrtc "$src" "out/${k%.cu}.ptx" "$karch" "$CUDA_INC"
 	# A source that includes kvtype.cuh is also built with the KV cache as f16: <name>_kv16.ptx, the twin module the resident loads
 	# for an f16 KV build (docs/completed/task-cuda-f16-kv-2026-10.md). The module above is built WITHOUT the define and must not change.
 	if grep -q 'kvtype.cuh' "$src"; then

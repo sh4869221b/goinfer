@@ -8,6 +8,7 @@ import (
 	"os"
 	"testing"
 
+	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
 )
 
@@ -24,7 +25,7 @@ import (
 //
 // Regenerate (seeded tiny Olmo3ForCausalLM checkpoint + golden, both reproducible):
 //
-//	~/.venv-nemotron3/bin/python scripts/pin_olmo3_tiny.py
+//	GOWORK=off go generate -run refforward ./decoder/
 const (
 	olmo3ModelDir        = "../testdata/olmo3-tiny"
 	olmo3ForwardGolden   = "../testdata/olmo3_forward_golden.json"
@@ -37,7 +38,7 @@ func TestOlmo3_forwardParity(t *testing.T) {
 	}
 	raw, err := os.ReadFile(olmo3ForwardGolden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no Olmo3 golden at %s — regenerate with scripts/pin_olmo3_tiny.py", olmo3ForwardGolden)
+		t.Skipf("no Olmo3 golden at %s — regenerate with go generate -run refforward ./decoder/", olmo3ForwardGolden)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -47,25 +48,25 @@ func TestOlmo3_forwardParity(t *testing.T) {
 		t.Fatalf("parse golden: %v", err)
 	}
 	if _, err := os.Stat(olmo3ModelDir + "/model.safetensors"); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no Olmo3 checkpoint at %s — regenerate with scripts/pin_olmo3_tiny.py", olmo3ModelDir)
+		t.Skipf("no Olmo3 checkpoint at %s — restore the committed fixture (built by its pin script; refforward's docs/anchors.md names it)", olmo3ModelDir)
 	}
 
 	m, err := Load(olmo3ModelDir, Options{})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if m.w.arch.Name != "olmo3" {
-		t.Fatalf("resolved arch %q, want olmo3", m.w.arch.Name)
+	if m.w.Arch.Name != "olmo3" {
+		t.Fatalf("resolved arch %q, want olmo3", m.w.Arch.Name)
 	}
-	if m.w.arch.NormPlacement != NormPostOnly {
-		t.Errorf("NormPlacement = %v, want NormPostOnly", m.w.arch.NormPlacement)
+	if m.w.Arch.NormPlacement != darch.NormPostOnly {
+		t.Errorf("NormPlacement = %v, want NormPostOnly", m.w.Arch.NormPlacement)
 	}
-	if !m.w.arch.QKNorm || !m.w.arch.QKNormWhole {
-		t.Errorf("QKNorm/QKNormWhole = %v/%v, want true/true", m.w.arch.QKNorm, m.w.arch.QKNormWhole)
+	if !m.w.Arch.QKNorm || !m.w.Arch.QKNormWhole {
+		t.Errorf("QKNorm/QKNormWhole = %v/%v, want true/true", m.w.Arch.QKNorm, m.w.Arch.QKNormWhole)
 	}
 	// The whole-vector QK-norm weight is [num_heads*head_dim] wide, not [head_dim] — confirms the
 	// tensor was loaded at the right length, not silently truncated/padded.
-	wantQNormLen := m.w.arch.NumHeads * m.w.arch.HeadDim
+	wantQNormLen := m.w.Arch.NumHeads * m.w.Arch.HeadDim
 	if got := len(m.w.Layers[0].QNorm); got != wantQNormLen {
 		t.Errorf("layer 0 QNorm length = %d, want %d (num_heads*head_dim)", got, wantQNormLen)
 	}

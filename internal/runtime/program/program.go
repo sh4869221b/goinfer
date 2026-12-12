@@ -43,6 +43,7 @@ type Op struct {
 	Gated  GatedAttnParams  `fp:"gated"`
 	G4     Gemma4AttnParams `fp:"g4"`
 	Norms  NormEpsParams    `fp:"norms"` // opGemma4MoE and opPLE
+	Ink    Inkling2Params   `fp:"ink,omitzero"`
 }
 
 // NormSlot selects which of a layer's norm weights an opNorm applies.
@@ -172,6 +173,21 @@ type Gemma4AttnParams struct {
 	OwnsKV  bool
 }
 
+// Inkling2Params are an opInkling2's: the visit's physical layer (whose weights it reads) and pass through the loop core,
+// whether it starts an attention-residual block, and the numerics of the visit. The head counts, widths and the expert
+// geometry are shapes, read from the Architecture; the MoE routing is FFN.MoE on the same operation.
+type Inkling2Params struct {
+	Phys, Pass       int
+	Boundary, SWA    bool
+	Eps              float64
+	QKClip, RelClip  float64
+	LogFloor         int
+	LogAlpha         float64
+	ConvK            int
+	Window, Extent   int // the attention window (0 on a full layer) and the relative-bias extent
+	SituBeta, SituUp float64
+}
+
 // NormEpsParams are the norm epsilon and (1+w) of an operation with norms inside it (opGemma4MoE, opPLE).
 type NormEpsParams struct {
 	Eps    float64
@@ -223,13 +239,13 @@ type MoEConfig struct {
 	RoutedScale   float64 // routed_scaling_factor applied to the top-k weights (0 or 1 = no-op).
 	SharedUngated bool    // GLM/DeepSeek add the shared expert with NO sigmoid gate (out += shared(h)); else the Qwen2-MoE sigmoid(SharedGate·h) gate.
 
-	// Group-limited routing (DeepSeek-V3 noaux_tc). Experts are partitioned into
-	// NGroup contiguous groups; each group is scored by its top-2 selection scores
-	// summed, the top TopkGroup groups are kept, and the per-token top-k is taken
-	// only among experts in those groups. NGroup ≤ 1 (GLM, V2-Lite) ⇒ no grouping,
-	// the plain global top-k.
-	NGroup    int
-	TopkGroup int
+	// Group-limited routing. Experts are partitioned into NGroup contiguous groups; each group is scored, the top TopkGroup
+	// groups are kept, and the per-token top-k is taken only among experts in those groups. NGroup ≤ 1 (GLM, V2-Lite) ⇒ no
+	// grouping, the plain global top-k. A group's score is the sum of its two best selection scores (DeepSeek-V3 noaux_tc),
+	// or with GroupMaxScore its single best (DeepSeek-V2 group_limited_greedy).
+	NGroup        int
+	TopkGroup     int
+	GroupMaxScore bool `fp:"group_max_score,omitzero"`
 
 	// Gemma 4 26B-A4B router extras (Gemma4TextRouter; false for every other MoE family). Selection is still softmax over all
 	// experts, top-k, renorm (NormTopKProb is unconditionally true), so routeExperts applies; these two flags add the parts it

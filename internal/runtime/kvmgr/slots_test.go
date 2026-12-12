@@ -2,13 +2,14 @@ package kvmgr
 
 import (
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"slices"
 	"testing"
 )
 
 // naiveScore is Score written the long way round, from the rules and not from the implementation: walk the two token
-// lists, and treat each held image span as one unit that either matches a claim whole or stops the walk at its start.
+// lists, treat each held image span as one unit that either matches a claim whole or stops the walk at its start, and
+// stop at a claim the held sequence holds no span for.
 func naiveScore(held, req []int, heldImgs, claims []ImageSpan, sameRoot, recurrent bool) int {
 	if len(held) == 0 || len(req) == 0 || !sameRoot {
 		return 0
@@ -52,6 +53,9 @@ func naiveScore(held, req []int, heldImgs, claims []ImageSpan, sameRoot, recurre
 			i = sp.Start + sp.Len
 			continue
 		}
+		if _, ok := claim(i); ok { // a claimed image the held sequence holds as text
+			return i
+		}
 		if held[i] != req[i] {
 			return i
 		}
@@ -75,28 +79,28 @@ func TestOracle_slots(t *testing.T) {
 	cm := ClassMap{Floor: 96, MinRows: 16}
 	for seed := int64(1); seed <= 8; seed++ {
 		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
-			rng := rand.New(rand.NewSource(seed))
+			rng := rand.New(rand.NewPCG(uint64(seed), 0))
 			recurrent := seed%4 == 0
-			a := NewSlots(1 + rng.Intn(4))
+			a := NewSlots(1 + rng.IntN(4))
 			model := make([]slotModel, a.Count())
 			var history [][]int
 			randTokens := func(n int) []int {
 				out := make([]int, n)
 				for i := range out {
-					out[i] = rng.Intn(4)
+					out[i] = rng.IntN(4)
 				}
 				return out
 			}
 			request := func() Request {
-				r := Request{Root: roots[rng.Intn(len(roots))]}
-				if len(history) > 0 && rng.Intn(4) != 0 {
-					h := history[rng.Intn(len(history))]
-					r.Tokens = append(r.Tokens, h[:rng.Intn(len(h)+1)]...)
+				r := Request{Root: roots[rng.IntN(len(roots))]}
+				if len(history) > 0 && rng.IntN(4) != 0 {
+					h := history[rng.IntN(len(history))]
+					r.Tokens = append(r.Tokens, h[:rng.IntN(len(h)+1)]...)
 				}
-				r.Tokens = append(r.Tokens, randTokens(rng.Intn(3*BlockRows))...)
-				if n := len(r.Tokens); n > 4 && rng.Intn(3) == 0 {
-					at := rng.Intn(n - 3)
-					r.Images = []ImageSpan{{Start: at, Len: 1 + rng.Intn(min(n-at, 40)), Hash: uint64(rng.Intn(3))}}
+				r.Tokens = append(r.Tokens, randTokens(rng.IntN(3*BlockRows))...)
+				if n := len(r.Tokens); n > 4 && rng.IntN(3) == 0 {
+					at := rng.IntN(n - 3)
+					r.Images = []ImageSpan{{Start: at, Len: 1 + rng.IntN(min(n-at, 40)), Hash: uint64(rng.IntN(3))}}
 				}
 				return r
 			}
@@ -140,8 +144,8 @@ func TestOracle_slots(t *testing.T) {
 					t.Fatalf("seed %d op %d: %d blocks published; the index holds %d, the cache %d, %d blocks in use (%d tails)", seed, op, published, inIndex, m.Cached(), m.Blocks(), tails(a))
 				}
 			}
-			for op := 0; op < 4000; op++ {
-				switch k := rng.Intn(10); {
+			for op := range 4000 {
+				switch k := rng.IntN(10); {
 				case k < 6: // a generation: score every slot, pick, bind, forget, and usually commit
 					req := request()
 					scores, lens, uses := make([]int, a.Count()), make([]int, a.Count()), make([]uint64, a.Count())
@@ -156,7 +160,7 @@ func TestOracle_slots(t *testing.T) {
 					a.SetBound(pick)
 					a.Touch(pick)
 					reuse := cm.DeclineShortLead(len(req.Tokens), scores[pick])
-					announced := rng.Intn(5) != 0
+					announced := rng.IntN(5) != 0
 					if announced {
 						a.Acquired(pick, reuse, req.Tokens)
 					} else {
@@ -165,10 +169,10 @@ func TestOracle_slots(t *testing.T) {
 					prev := model[pick]
 					a.Forget(pick)
 					model[pick] = slotModel{}
-					if rng.Intn(6) == 0 || len(req.Tokens) == 0 {
+					if rng.IntN(6) == 0 || len(req.Tokens) == 0 {
 						break // a cancelled generation: the slot stays forgotten
 					}
-					gen := randTokens(rng.Intn(BlockRows))
+					gen := randTokens(rng.IntN(BlockRows))
 					all := append(slices.Clone(req.Tokens), gen...)
 					imgs := slices.Clone(req.Images) // a span with hash 0 is held too: it claims nothing and must never match
 					a.Commit(pick, req.Root, all, imgs, len(req.Tokens), cm)
@@ -218,7 +222,7 @@ func TestOracle_slots(t *testing.T) {
 					a.Forget(a.Bound())
 					model[a.Bound()] = slotModel{}
 				default: // the slot count changes: the bound slot becomes slot 0, the rest are emptied
-					n := 1 + rng.Intn(4)
+					n := 1 + rng.IntN(4)
 					if n != a.Count() {
 						keep := model[a.Bound()]
 						a.Resize(n)
@@ -266,18 +270,17 @@ func TestPickSlot(t *testing.T) {
 
 // A request for 20,000 tokens (Claude Code's first request) and its completion: what the manager adds to a request.
 func benchRequest(b *testing.B, n int) {
-	rng := rand.New(rand.NewSource(1))
+	rng := rand.New(rand.NewPCG(1, 0))
 	prompt := make([]int, n)
 	for i := range prompt {
-		prompt[i] = rng.Intn(150000)
+		prompt[i] = rng.IntN(150000)
 	}
 	gen := prompt[:min(500, n)]
 	a := NewSlots(2)
 	root := Root{Model: "qwen2.5-7b/int4/metal", Precision: "f16"}
 	cm := ClassMap{Floor: 512, MinRows: 16}
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		req := Request{Root: root, Tokens: prompt}
 		scores, lens, uses := []int{a.Score(0, req, false), a.Score(1, req, false)}, []int{a.Len(0), a.Len(1)}, []uint64{a.Use(0), a.Use(1)}
 		pick := PickSlot(scores, lens, uses, nil)
@@ -382,5 +385,53 @@ func TestSlots_floor(t *testing.T) {
 	a.Resize(2)
 	if got := a.Score(0, short, false); got != 0 {
 		t.Errorf("after a resize, below the floor of the slot it kept, a prefix scores %d", got)
+	}
+}
+
+func TestSlots_ephemeralEvictionAndMarkReadOnly(t *testing.T) {
+	root := Root{Model: "m", Precision: "f16"}
+	cm := ClassMap{}
+
+	a := NewSlots(2)
+	mainToks := []int{1, 2, 3, 4, 5, 6, 7, 8}
+	a.Acquired(0, 0, mainToks[:6])
+	a.Commit(0, root, mainToks, nil, 6, cm)
+	a.Touch(0)
+	if a.Ephemeral(0) {
+		t.Fatalf("main slot marked ephemeral")
+	}
+
+	sideToks := []int{9, 10, 11, 12}
+	a.Acquired(1, 0, sideToks[:3])
+	a.MarkReadOnly(1)
+	a.Commit(1, root, sideToks, nil, 3, cm)
+	a.Touch(1)
+	if !a.Ephemeral(1) {
+		t.Fatalf("read-only slot not marked ephemeral")
+	}
+
+	// Slot 1 is newer (uses[1] > uses[0]), yet PickSlotEphemeral and PickSpareSlot must pick slot 1 ahead of slot 0.
+	lens := []int{a.Len(0), a.Len(1)}
+	uses := []uint64{a.Use(0), a.Use(1)}
+	ephem := []bool{a.Ephemeral(0), a.Ephemeral(1)}
+	if got := PickSpareSlot(lens, uses, nil, ephem); got != 1 {
+		t.Fatalf("PickSpareSlot = %d, want 1", got)
+	}
+	if got := PickSlotEphemeral([]int{0, 0}, lens, nil, uses, nil, ephem, BlockRows); got != 1 {
+		t.Fatalf("PickSlotEphemeral = %d, want 1", got)
+	}
+
+	// A non-ephemeral continuation wins over an ephemeral fork with equal or slightly higher score.
+	if got := PickSlotEphemeral([]int{8, 9}, []int{8, 12}, []int{6, 0}, uses, nil, ephem, BlockRows); got != 0 {
+		t.Fatalf("PickSlotEphemeral main vs ephemeral fork = %d, want 0", got)
+	}
+
+	// An in-place read-only request on a non-ephemeral main slot keeps the slot non-ephemeral.
+	ext := append(slices.Clone(mainToks), 20, 21)
+	a.Acquired(0, len(mainToks), ext)
+	a.MarkReadOnly(0)
+	a.Commit(0, root, append(ext, 22), nil, len(ext), cm)
+	if a.Ephemeral(0) {
+		t.Fatalf("in-place read-only continuation turned main slot ephemeral")
 	}
 }

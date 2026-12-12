@@ -6,20 +6,22 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
 
 // TestQwen3Deepstack_tiny is G-S10b's tiny half: a tiny
-// Qwen3-VL tower WITH DeepStack (blocks 0 and 1), every LayerNorm randomised, against transformers' Qwen3VLVisionModel
-// on two images (testdata/qwen3vl-vision-tiny, pinned by goinfer's scripts/pin_qwen3vl_vision_tiny.py). ForwardDeepstack's
+// Qwen3-VL tower WITH DeepStack (blocks 0 and 1), every LayerNorm randomised, against the refforward Qwen3VLVisionModel
+// golden on two images (testdata/qwen3vl-vision-tiny; GOWORK=off go generate -run refforward ./internal/vision/; fixture
+// builder named in refforward's docs/anchors.md). ForwardDeepstack's
 // main rows and each DeepStack set at worst-row cosine >= 0.9999, and the planted defect, each DeepStack merger's
 // post-shuffle LayerNorm dropped, must fall under it.
 func TestQwen3Deepstack_tiny(t *testing.T) {
 	const dir = "testdata/qwen3vl-vision-tiny"
 	f, err := os.Open(dir + "/golden.json.gz")
 	if err != nil {
-		t.Skipf("no fixture: %v", err)
+		t.Fatalf("no golden (%v); run GOWORK=off go generate -run refforward ./internal/vision/", err)
 	}
 	defer f.Close()
 	zr, err := gzip.NewReader(f)
@@ -83,7 +85,7 @@ func TestQwen3Deepstack_tiny(t *testing.T) {
 	// The planted defect: each DeepStack merger without its post-shuffle LayerNorm (fc1 -> GELU -> fc2 straight on the
 	// shuffled rows), from the same tapped block outputs.
 	h := map[int][]float32{}
-	if _, err := e.forwardBlocks(g.PixelValues, g.Grids, func(li int, x []float32) { h[li] = append([]float32(nil), x...) }); err != nil {
+	if _, err := e.forwardBlocks(g.PixelValues, g.Grids, func(li int, x []float32) { h[li] = slices.Clone(x) }); err != nil {
 		t.Fatal(err)
 	}
 	c := e.Cfg
@@ -109,7 +111,7 @@ func TestQwen3Deepstack_tiny(t *testing.T) {
 // TestQwen3VisionEncoder_realDeepstack is G-S10b's real half (goinfer's task-multimodal-support-2026-10.md, S10): the
 // Qwen3-VL-2B tower (AIKIT_QWEN3VL_2B, default ~/models/qwen3-vl-2b-instruct) against transformers on the four F2a
 // images, from HF's own pixel values (AIKIT_QWEN3VL_TOWER_ARTIFACTS, written by goinfer's
-// scripts/pin_qwen3vl_tower_real.py). Every stage, the embed (patch embed plus position rows, block 0's input), each
+// the removed scripts/pin_qwen3vl_tower_real.py, in git history). Every stage, the embed (patch embed plus position rows, block 0's input), each
 // block, the main merger and each DeepStack set, at worst-row cosine >= 0.9999; the first stage under it is named, and
 // a worst stage in 0.999-0.9999 is ambiguous (parked).
 func TestQwen3VisionEncoder_realDeepstack(t *testing.T) {
@@ -194,7 +196,7 @@ func TestQwen3VisionEncoder_realDeepstack(t *testing.T) {
 		}
 		stages = append(stages, stage{"embed", emb, g.Hidden})
 		blocks := map[int][]float32{}
-		if _, err := e.forwardBlocks(px, grid, func(li int, h []float32) { blocks[li] = append([]float32(nil), h...) }); err != nil {
+		if _, err := e.forwardBlocks(px, grid, func(li int, h []float32) { blocks[li] = slices.Clone(h) }); err != nil {
 			t.Fatal(err)
 		}
 		for L := range g.Depth {
@@ -253,7 +255,7 @@ func TestQwen3Deepstack_exportRecomposes(t *testing.T) {
 		t.Fatal(err)
 	}
 	taps := map[int][]float32{}
-	last, err := e.forwardBlocks(px, grid, func(li int, h []float32) { taps[li] = append([]float32(nil), h...) })
+	last, err := e.forwardBlocks(px, grid, func(li int, h []float32) { taps[li] = slices.Clone(h) })
 	if err != nil {
 		t.Fatal(err)
 	}

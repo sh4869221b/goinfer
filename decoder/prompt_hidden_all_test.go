@@ -7,10 +7,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
+	"strings"
 	"testing"
 
-	"github.com/townsendmerino/aikit/embed"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 )
 
 // D11's gate: the final-norm hidden state at EVERY prompt position must
@@ -23,32 +24,37 @@ import (
 // model.safetensors, and a gate whose key subtest can vanish into a skip is not a gate.
 //
 // Both the public path and the sequential path are compared with HF, so a mutation of either final-norm site fails.
-// Regenerate the golden with scripts/pin_prompt_hidden_all.py.
+// The goldens are refforward's (refforward_goldens_test.go), one per checkpoint.
 type hiddenAllGolden struct {
-	Fixtures []struct {
-		Checkpoint string
-		ModelType  string `json:"model_type"`
-		HiddenSize int    `json:"hidden_size"`
-		Prompts    []struct {
-			IDs       []int
-			Hidden    [][]float64
-			ShapeOnly bool `json:"shape_only"`
-		}
+	Fixtures []hiddenFixture
+}
+
+type hiddenFixture struct {
+	Checkpoint string `json:"-"`
+	HiddenSize int    `json:"hidden_size"`
+	Prompts    []struct {
+		IDs    []int
+		Hidden [][]float64
 	}
 }
 
 func loadHiddenAllGolden(t *testing.T) hiddenAllGolden {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("testdata", "prompt_hidden_all_golden.json"))
-	if err != nil {
-		t.Fatalf("no golden (a skip would hide it; run scripts/pin_prompt_hidden_all.py): %v", err)
-	}
 	var g hiddenAllGolden
-	if err := json.Unmarshal(raw, &g); err != nil {
-		t.Fatal(err)
-	}
-	if len(g.Fixtures) < 3 {
-		t.Fatalf("golden has %d fixtures, want the dense, normw and MoE tiny checkpoints", len(g.Fixtures))
+	for _, ckpt := range []string{"qwen3_5-tiny-normw", "qwen3_5-tiny", "qwen3_5_moe-tiny"} {
+		name := "prompt_hidden_" + strings.ReplaceAll(ckpt, "-", "_") + "_golden.json"
+		raw, err := os.ReadFile(filepath.Join("testdata", name))
+		if err != nil {
+			t.Fatalf("no golden (a skip would hide it): %v", err)
+		}
+		fx := hiddenFixture{Checkpoint: ckpt}
+		if err := json.Unmarshal(raw, &fx); err != nil {
+			t.Fatal(err)
+		}
+		if len(fx.Prompts) == 0 {
+			t.Fatalf("%s has no prompts", name)
+		}
+		g.Fixtures = append(g.Fixtures, fx)
 	}
 	return g
 }
@@ -90,11 +96,11 @@ func TestPromptHiddenAll_matchesHF(t *testing.T) {
 	}
 	for _, fx := range g.Fixtures {
 		m := loadFixtureModel(t, fx.Checkpoint, "")
-		if m.w.arch.qwen35 == nil {
+		if m.w.Arch.Qwen35 == nil {
 			t.Fatalf("%s is expected to be a Qwen3.5-family model; the test would not cover the Qwen3.5 path", fx.Checkpoint)
 		}
-		if m.w.arch.HiddenDim != fx.HiddenSize {
-			t.Fatalf("%s: hidden %d, golden %d", fx.Checkpoint, m.w.arch.HiddenDim, fx.HiddenSize)
+		if m.w.Arch.HiddenDim != fx.HiddenSize {
+			t.Fatalf("%s: hidden %d, golden %d", fx.Checkpoint, m.w.Arch.HiddenDim, fx.HiddenSize)
 		}
 		for _, p := range paths {
 			t.Run(fx.Checkpoint+"/"+p.name, func(t *testing.T) {
@@ -119,7 +125,7 @@ func TestPromptHiddenAll_matchesHF(t *testing.T) {
 						}
 						cos, rel := cosAndRel(got[pos], pr.Hidden[pos])
 						worstCos, worstRel = math.Min(worstCos, cos), math.Max(worstRel, rel)
-						if pr.ShapeOnly {
+						if len(pr.IDs) == 1 {
 							continue // length 1: attention over one key is the identity; shape and finiteness only, not a correctness bar
 						}
 						compared++
@@ -130,10 +136,10 @@ func TestPromptHiddenAll_matchesHF(t *testing.T) {
 							t.Errorf("prompt %d (%d tokens) position %d: relative L2 %.3g > 1e-5", pi, len(pr.IDs), pos, rel)
 						}
 					}
-					t.Logf("prompt %d (%2d tokens%s): worst cosine %.8f, worst relative L2 %.3g over %d positions", pi, len(pr.IDs), map[bool]string{true: ", shape only", false: ""}[pr.ShapeOnly], worstCos, worstRel, len(got))
+					t.Logf("prompt %d (%2d tokens%s): worst cosine %.8f, worst relative L2 %.3g over %d positions", pi, len(pr.IDs), map[bool]string{true: ", shape only", false: ""}[len(pr.IDs) == 1], worstCos, worstRel, len(got))
 				}
 				if compared < 100 { // 117 positions per fixture less the 1 shape-only: a vacuous loop would pass anything
-					t.Fatalf("only %d positions were compared against HF", compared)
+					t.Fatalf("only %d positions were compared against the reference", compared)
 				}
 			})
 		}
@@ -176,7 +182,7 @@ func TestPromptHiddenAll_batchedMatchesSequential(t *testing.T) {
 			for _, n := range []int{2, 5, 13, 32, 64} {
 				ids := make([]int, n)
 				for i := range ids {
-					ids[i] = (i*37 + 11) % m.w.arch.VocabSize
+					ids[i] = (i*37 + 11) % m.w.Arch.VocabSize
 				}
 				if !m.qwen35BatchN(n, m.NewCache(n)) {
 					t.Fatalf("%d tokens: the batched Qwen3.5 path does not apply, so this would compare a path with itself", n)
@@ -230,7 +236,7 @@ func TestPromptHiddenAll_refusesBadInput(t *testing.T) {
 	if _, err := m.PromptHiddenAll(ctx, nil); err == nil {
 		t.Error("an empty prompt was accepted")
 	}
-	if _, err := m.PromptHiddenAll(ctx, []int{1, m.w.arch.VocabSize}); err == nil {
+	if _, err := m.PromptHiddenAll(ctx, []int{1, m.w.Arch.VocabSize}); err == nil {
 		t.Error("a token id past the vocabulary was accepted")
 	}
 	if _, err := m.PromptHiddenAll(ctx, []int{1, -2}); err == nil {
@@ -254,7 +260,7 @@ func TestPromptHiddenAll_rowsDoNotAlias(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := append([]float32(nil), rows[1]...)
+	before := slices.Clone(rows[1])
 	rows[0] = append(rows[0], 12345)
 	for j := range rows[0] {
 		rows[0][j] = 0
@@ -267,8 +273,8 @@ func TestPromptHiddenAll_rowsDoNotAlias(t *testing.T) {
 }
 
 func medianOf(v []float64) float64 {
-	c := append([]float64(nil), v...)
-	sort.Float64s(c)
+	c := slices.Clone(v)
+	slices.Sort(c)
 	return c[len(c)/2]
 }
 
@@ -277,26 +283,26 @@ func medianOf(v []float64) float64 {
 // fails if the table is the wrong one; this pins the accessor itself, against the checkpoint's own tensors.
 func TestOutputEmbeddingRow_isTheLMHeadOnAnUntiedModel(t *testing.T) {
 	m := loadFixtureModel(t, "qwen3_5-tiny-normw", "")
-	if m.w.arch.TiedLMHead {
+	if m.w.Arch.TiedLMHead {
 		t.Fatal("the fixture is expected to have a separate lm_head")
 	}
-	st, err := embed.OpenSafetensors(filepath.Join("testdata", "qwen3_5-tiny-normw", "model.safetensors"))
+	st, err := safetensors.OpenSafetensors(filepath.Join("testdata", "qwen3_5-tiny-normw", "model.safetensors"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
 	hs := m.HiddenSize()
-	lm, err := st.TensorF32("lm_head.weight", m.w.arch.VocabSize, hs)
+	lm, err := st.TensorF32("lm_head.weight", m.w.Arch.VocabSize, hs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	emb, err := st.TensorF32("model.embed_tokens.weight", m.w.arch.VocabSize, hs)
+	emb, err := st.TensorF32("model.embed_tokens.weight", m.w.Arch.VocabSize, hs)
 	if err != nil {
 		t.Fatal(err)
 	}
 	differ := false
 	row := make([]float32, hs)
-	for _, id := range []int{0, 1, 17, 128, m.w.arch.VocabSize - 1} {
+	for _, id := range []int{0, 1, 17, 128, m.w.Arch.VocabSize - 1} {
 		if err := m.OutputEmbeddingRow(id, row); err != nil {
 			t.Fatal(err)
 		}
@@ -310,7 +316,7 @@ func TestOutputEmbeddingRow_isTheLMHeadOnAnUntiedModel(t *testing.T) {
 	if !differ {
 		t.Fatal("the lm_head and the embedding are identical on every probed row, so this test cannot tell them apart")
 	}
-	if m.OutputEmbeddingRow(m.w.arch.VocabSize, row) == nil || m.OutputEmbeddingRow(-1, row) == nil {
+	if m.OutputEmbeddingRow(m.w.Arch.VocabSize, row) == nil || m.OutputEmbeddingRow(-1, row) == nil {
 		t.Error("an id outside the vocabulary was accepted")
 	}
 	if m.OutputEmbeddingRow(0, row[:hs-1]) == nil {
@@ -344,7 +350,7 @@ func (s *stubResidualAll) ResidualAll(_ context.Context, embeddings [][]float32,
 // malformed answer falls back to the CPU rows; a cancellation returns. (The device kernels' numerics are the backend modules' tests'; this pins the decoder's side.)
 func TestPromptHiddenAll_residentRowsGetTheHostFinalNorm(t *testing.T) {
 	m := loadFixtureModel(t, "qwen3_5-tiny-normw", "")
-	a := m.w.arch
+	a := m.w.Arch
 	ids := []int{3, 9, 27, 81, 5}
 	cpu, err := m.PromptHiddenAll(context.Background(), ids)
 	if err != nil {
@@ -359,7 +365,7 @@ func TestPromptHiddenAll_residentRowsGetTheHostFinalNorm(t *testing.T) {
 	}
 	want := make([][]float32, len(raw))
 	for i, r := range raw {
-		want[i] = append([]float32(nil), r...)
+		want[i] = slices.Clone(r)
 		normalize(a, want[i], m.w.FinalNorm, m.w.FinalNormBias, a.HiddenDim)
 	}
 
@@ -422,7 +428,7 @@ func TestPromptHiddenAll_residentRowsGetTheHostFinalNorm(t *testing.T) {
 func cloneRows(r [][]float32) [][]float32 {
 	out := make([][]float32, len(r))
 	for i := range r {
-		out[i] = append([]float32(nil), r[i]...)
+		out[i] = slices.Clone(r[i])
 	}
 	return out
 }

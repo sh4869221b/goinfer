@@ -13,7 +13,7 @@ type Rates struct {
 	Int8 float64
 	// MambaProjInt8: a quantized Nemotron-H holds its two Mamba projections at int8 rather than f32.
 	MambaProjInt8 bool
-	// MLAProjInt8: a load armed for int8 MLA holds the q-LoRA pair and kv-A projections at int8 rather than f32.
+	// MLAProjInt8: a quantized load holds the q-LoRA pair at int8 rather than f32.
 	MLAProjInt8 bool
 	// Kept (GGUF only, nil for none) prices a tensor the load keeps in its stored encoding, and reports false for any other.
 	Kept func(name string, dims []int) (bytes float64, ok bool)
@@ -62,8 +62,9 @@ func GGUFWeightBytes(names []string, dims func(name string) ([]int, bool), arch 
 			sum += r.Int8 * float64(n)
 			continue
 		}
-		// Mamba-2 and MLA tensors stay f32 whatever the requested quant: price them at what they cost.
-		if F32PinnedTensorName(name) {
+		// Mamba-2 and MLA tensors stay f32 whatever the requested quant, as do Inkling 2's 2-D small tensors: price them at
+		// what they cost.
+		if F32PinnedTensorName(name) || arch == "inkling2_loop" && inkling2F32Tensor(name) {
 			sum += 4 * float64(n)
 			continue
 		}
@@ -179,10 +180,10 @@ func KVBytesPerPosition(layers, kvHeads, headDim int, kvF16, kvI8 bool) int64 {
 // Nemotron-H's Mamba-2 in_proj/out_proj/conv1d ARE matched, via the full "mixer.in_proj"/"mixer.out_proj"/"mixer.conv1d" compound
 // (never bare "mixer." or bare "in_proj"), which no other Nemotron block kind contains.
 //
-// A load armed for int8 MLA holds its q-LoRA pair and kv-A at int8 instead (mlaInt8TensorName, checked first).
+// A quantized load holds MLA's q-LoRA pair at int8 instead (mlaInt8TensorName, checked first).
 //
 // KNOWN RESIDUAL GAP, left unfixed rather than over-matched: MLA's output projection (self_attn.o_proj.weight / Bailing's dense.weight)
-// and a LoRA-less q_proj are held f32, but "o_proj"/"q_proj"/"dense.weight" are ordinary quantizable tensor names in every non-MLA
+// and a LoRA-less q_proj are held int8 on a quantized load and f32 otherwise, but "o_proj"/"q_proj"/"dense.weight" are ordinary quantizable tensor names in every non-MLA
 // family, so they are priced at the load's rate: a small, honest under-estimate at int4
 // (TestFitEstimate_f32PinnedMixersAgreeWithResident).
 func F32PinnedTensorName(name string) bool {
@@ -200,10 +201,10 @@ func F32PinnedTensorName(name string) bool {
 	return false
 }
 
-// mlaInt8TensorName reports whether name is an MLA q-LoRA or kv-A projection, which a load armed for int8 MLA holds as per-row int8.
-// kv_b is not one: it stays f32.
+// mlaInt8TensorName reports whether name is an MLA q-LoRA projection, which a quantized load holds as per-row int8. kv_a
+// and kv_b are not: they stay f32.
 func mlaInt8TensorName(name string) bool {
-	for _, s := range []string{"attn_q_a.", "attn_q_b.", "attn_kv_a_mqa.", "q_a_proj.", "q_b_proj.", "kv_a_proj"} {
+	for _, s := range []string{"attn_q_a.", "attn_q_b.", "q_a_proj.", "q_b_proj."} {
 		if strings.Contains(name, s) {
 			return true
 		}
@@ -245,6 +246,19 @@ func embeddingTensorName(name string) bool {
 	}
 	for _, s := range []string{"embed_tokens.weight", "lm_head.weight", "tok_embeddings.weight", "wte.weight", "word_embeddings.weight", "embed_in.weight", "embed_out.weight"} {
 		if name == s || strings.HasSuffix(name, "."+s) {
+			return true
+		}
+	}
+	return false
+}
+
+// inkling2F32Tensor reports whether an Inkling 2 GGUF tensor of two or more dimensions loads as f32 (the conv taps, the clip
+// scales, the relative-bias profiles, the attention-residual and message queries, the loop controllers). The router's own
+// f32 load is priced as every family's router is.
+func inkling2F32Tensor(name string) bool {
+	for _, s := range []string{"_conv.weight", "_clip.weight", "attn_rel_bias.weight", "_res_query.weight", "loop_msg_query.weight",
+		"_ctrl_down.weight", "_ctrl_gain.weight", "_ctrl_forget.weight"} {
+		if strings.HasSuffix(name, s) {
 			return true
 		}
 	}

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -52,9 +51,8 @@ func TestKVDeliveredBytes_CPU(t *testing.T) {
 				if c.refused || c.delivered == kvPrecNone {
 					continue
 				}
-				m, err := Load(filepath.Join("..", "testdata", f.dir), kvMatrixOpts(p, v))
-				var r *KVRefusal
-				if errors.As(err, &r) || err != nil {
+				m, err := Load(kvMatrixFixturePath(f.dir), kvMatrixOpts(p, v))
+				if _, ok := errors.AsType[*KVRefusal](err); ok || err != nil {
 					t.Fatalf("%s / %s / --kv %s: Load: %v", p.name, f.group, v, err)
 				}
 				cache := m.NewCache(16)

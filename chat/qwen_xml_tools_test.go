@@ -91,13 +91,24 @@ func TestQwen35NativeTools_matchHF(t *testing.T) {
 		}
 		tm := tmpl.WithToolFormat(ToolFormatTemplate).WithThinking(mode[c.Mode])
 		got := tm.RenderTools(system, turns, tools)
-		if got != c.Prompt {
+		want := c.Prompt
+		// Prefix-stable history rule (G10): Qwen3.5 keeps each history turn's think block, its reasoning across a new user
+		// query and the empty block where there is none, so every request extends the previous prompt and reply.
+		switch c.Name {
+		case "finished_loop":
+			want = strings.Replace(want, "<|im_start|>assistant\n<tool_call>", "<|im_start|>assistant\n<think>\nneed it\n</think>\n\n<tool_call>", 1)
+			want = strings.Replace(want, "<|im_start|>assistant\nIt is 18C.", "<|im_start|>assistant\n<think>\ngot it\n</think>\n\nIt is 18C.", 1)
+		case "tools_with_history":
+			want = strings.Replace(want, "<|im_start|>assistant\nHello!", "<|im_start|>assistant\n<think>\ngreet\n</think>\n\nHello!", 1)
+		}
+		want = withQwenHistoryBlocks(want)
+		if got != want {
 			i := 0
-			for i < len(got) && i < len(c.Prompt) && got[i] == c.Prompt[i] {
+			for i < len(got) && i < len(want) && got[i] == want[i] {
 				i++
 			}
 			lo := max(0, i-70)
-			t.Errorf("%s (enable_thinking=%s): first difference at byte %d\n got  %q\n want %q", c.Name, c.Mode, i, got[lo:min(len(got), i+110)], c.Prompt[lo:min(len(c.Prompt), i+110)])
+			t.Errorf("%s (enable_thinking=%s): first difference at byte %d\n got  %q\n want %q", c.Name, c.Mode, i, got[lo:min(len(got), i+110)], want[lo:min(len(want), i+110)])
 		}
 	}
 }
@@ -206,7 +217,7 @@ func TestParseXMLCalls_typedBySchema(t *testing.T) {
 	out := "I'll look that up.\n\n<tool_call>\n<function=search>\n<parameter=query>\ngo 1.24 release\n</parameter>\n<parameter=max_results>\n3\n</parameter>\n" +
 		"<parameter=ratio>\n1.5\n</parameter>\n<parameter=safe>\nTrue\n</parameter>\n<parameter=tags>\n[\"a\", \"b c\"]\n</parameter>\n" +
 		"<parameter=opts>\n{\"k\": [1, 2]}\n</parameter>\n<parameter=numstr>\n123\n</parameter>\n<parameter=nothing>\nNone\n</parameter>\n</function>\n</tool_call>"
-	tm := &Template{name: "chatml"}
+	tm := ChatML()
 	calls, lead := tm.ParseToolCallsFor(out, []Tool{searchTool})
 	if len(calls) != 1 || calls[0].Name != "search" || lead != "I'll look that up." {
 		t.Fatalf("calls=%+v lead=%q", calls, lead)
@@ -239,7 +250,7 @@ func TestParseXMLCalls_typedBySchema(t *testing.T) {
 
 // The Hermes JSON form still parses as it did; the two forms can share one reply; and what is not a complete call is not a call.
 func TestParseXMLCalls_formsAndFailures(t *testing.T) {
-	tm := &Template{name: "chatml"}
+	tm := ChatML()
 	tools := []Tool{searchTool}
 	jsonCall := "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>"
 	xmlCall := "<tool_call>\n<function=search>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
@@ -347,7 +358,7 @@ func TestDeclaresNativeTools_gemma4(t *testing.T) {
 }
 
 // Several tool results in a row are ONE user turn, in the template of every Qwen family goinfer's Hermes renderer serves — compared here byte
-// for byte against Qwen2.5-Coder's own template (testdata/chat_goldens/tools_qwen25_grouped.json, scripts/pin_qwen25_tools.py). The template
+// for byte against Qwen2.5-Coder's own template (testdata/chat_goldens/tools_qwen25_grouped.json, its generator, scripts/pin_qwen25_tools.py, was removed; see git history). The template
 // is read through Detect, because whether to group is read from the template's text: a bare ChatML() has no template and keeps a user turn
 // per result.
 func TestChatMLTools_groupedResultsMatchQwen25(t *testing.T) {

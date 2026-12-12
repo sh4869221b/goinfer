@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/rand"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,10 +27,11 @@ var gemma2Tiny = []string{"gemma2-tiny", "gemma2-hd-tiny"}
 // logit cosine over 16 positions and the resident's reported cap. capOff removes the attention softcap from BOTH sides.
 func gemma2TinyCosine(t *testing.T, fx, quant string, capOff bool) (worst float64, capReported float32) {
 	t.Helper()
-	was := decoder.SetAttnSoftcapOffForTest(capOff)
-	defer decoder.SetAttnSoftcapOffForTest(was)
 	ckpt := filepath.Join("../../testdata", fx)
-	mRes, err := decoder.Load(ckpt, decoder.Options{Backend: "cuda", Quant: quant})
+	resOpts, cpuOpts := decoder.Options{Backend: "cuda", Quant: quant}, decoder.Options{Backend: "cpu", Quant: quant}
+	decoder.SetAttnSoftcapOffForTest(&resOpts, capOff)
+	decoder.SetAttnSoftcapOffForTest(&cpuOpts, capOff)
+	mRes, err := decoder.Load(ckpt, resOpts)
 	if err != nil {
 		t.Fatalf("load cuda: %v", err)
 	}
@@ -38,7 +40,7 @@ func gemma2TinyCosine(t *testing.T, fx, quant string, capOff bool) (worst float6
 	if rf == nil {
 		t.Fatalf("%s at %s did not go resident: decode path %q; decline: %s", fx, quant, mRes.DecodePath(), mRes.ResidentDecline())
 	}
-	mCPU, err := decoder.Load(ckpt, decoder.Options{Backend: "cpu", Quant: quant})
+	mCPU, err := decoder.Load(ckpt, cpuOpts)
 	if err != nil {
 		t.Fatalf("load cpu: %v", err)
 	}
@@ -104,11 +106,17 @@ func TestGemma2Softcap_prefillBitIdentical(t *testing.T) {
 			if rf.attnCap == 0 || !rf.prefillReady {
 				t.Fatalf("attnCap %v, prefillReady %v: this test no longer exercises the capped batched prefill", rf.attnCap, rf.prefillReady)
 			}
+			// The row-batched exact kernels apply no cap, so no layer of a capped model routes to them, below attn_batched's bound or past it.
+			for l := range rf.layers {
+				if Ly := &rf.layers[l]; rf.foldEveryDepth(Ly) || rf.prefillSplitKVServes(Ly, 1<<15, false) {
+					t.Fatalf("layer %d of a capped model routes to the row-batched exact attention, which has no capped build", l)
+				}
+			}
 			_, nLayers, _, _, _, _, vocab := mc.Dims()
 			const n = 40
 			embs := make([][]float32, n)
 			for i := range n {
-				embs[i] = append([]float32(nil), mc.EmbedResidentForTest((i*53+7)%(vocab-1))...)
+				embs[i] = slices.Clone(mc.EmbedResidentForTest((i*53 + 7) % (vocab - 1)))
 			}
 			rf.Reset()
 			for i := range n - 1 {
@@ -120,7 +128,7 @@ func TestGemma2Softcap_prefillBitIdentical(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			seq = append([]float32(nil), seq...)
+			seq = slices.Clone(seq)
 			seqK, seqV := make([][]float32, nLayers), make([][]float32, nLayers)
 			for l := range nLayers {
 				seqK[l], seqV[l] = rf.readKVForTest(l, n)
@@ -202,6 +210,11 @@ func TestGemma2Softcap_lanesCUDA(t *testing.T) {
 	// the block drafter is declined by name
 	if _, err := rf.AttachDrafter(nil); err == nil || !strings.Contains(err.Error(), "attention softcap") {
 		t.Errorf("AttachDrafter on a capped target: got %v, want a decline naming the attention softcap", err)
+	}
+	// an int8 KV cache target is declined by name (the drafter's cache is f32 and KV_ST is a no-op under -DKV_I8)
+	rfI8 := &cudaResident{kvI8: true}
+	if _, err := rfI8.AttachDrafter(nil); err == nil || !strings.Contains(err.Error(), "int8") {
+		t.Errorf("AttachDrafter on an int8 KV target: got %v, want a decline naming int8 KV", err)
 	}
 }
 

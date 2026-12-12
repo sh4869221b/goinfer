@@ -1,12 +1,13 @@
 package decoder
 
 import (
+	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"strings"
 	"testing"
 )
 
 // admitArch resolves a representative arch for model type mt, or the config of the tiny fixture dir when mt is a path.
-func admitArch(t *testing.T, mt string) *Architecture {
+func admitArch(t *testing.T, mt string) *darch.Architecture {
 	t.Helper()
 	var cfg *Config
 	if strings.Contains(mt, "/") {
@@ -45,10 +46,10 @@ func TestAdmit_table(t *testing.T) {
 		{"nemotron MoE on cuda named", nemoMoE, AdmitFacts{Backend: "cuda", Residency: true, ProjsInt4: true}, "Nemotron-H MoE FFN block has no GPU resident implementation"},
 		{"nemotron MoE on webgpu overrides the shape", nemoMoE, AdmitFacts{Backend: "webgpu", Residency: true, ProjsInt4: true}, ""},
 		{"nemotron MoE on webgpu-subgroup overrides the shape", nemoMoE, AdmitFacts{Backend: "webgpu-subgroup", Residency: true, ProjsInt4: true}, ""},
-		{"own forward declines on the shape", "lfm2", AdmitFacts{Backend: "cuda", Residency: true, ActGroup: 32}, "arch is not eligible for the resident decode runner: own forward"},
+		{"own forward declines on the shape", "llama4_text", AdmitFacts{Backend: "cuda", Residency: true, ActGroup: 32}, "arch is not eligible for the resident decode runner: own forward"},
 		{"granite closed without the knob fact", "granitemoehybrid", AdmitFacts{Backend: "cuda", Residency: true}, "bring-up gate (GOINFER_SSM_RESIDENT unset)"},
-		// The knob fact opens the bring-up gate; CUDA's table then refuses the residual scale, as CUDA's build refuses Granite-4.0-H.
-		{"granite opened by the knob fact", "granitemoehybrid", AdmitFacts{Backend: "cuda", Residency: true, SSMResident: true}, "operation 2 (residual): cuda does not implement a residual scale"},
+		// The knob fact opens the bring-up gate; CUDA's table now implements ResidualScale, so Admit passes (CUDA's buildMamba still declines Mamba-carrying Granite-4.0-H).
+		{"granite opened by the knob fact", "granitemoehybrid", AdmitFacts{Backend: "cuda", Residency: true, SSMResident: true}, ""},
 		{"nemotron int8 needs int4 or the knob", "nemotron_h", AdmitFacts{Backend: "cuda", Residency: true}, "Nemotron-H runs resident with int4 projections only by default"},
 		{"nemotron int8 with the knob", "nemotron_h", AdmitFacts{Backend: "cuda", Residency: true, SSMResident: true}, ""},
 		{"activation groups before features", "bailing_hybrid", AdmitFacts{Backend: "webgpu", Residency: true, ActGroup: 32}, "ActQuantGroup 32: webgpu's resident projections"},

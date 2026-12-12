@@ -1,0 +1,24 @@
+{
+  "uses": [
+    "core",
+    "loaders",
+    "quant"
+  ],
+  "own": [
+    "decoder/config/config_llama.go",
+    "decoder/glm4_exaone4_olmo2_test.go",
+    "internal/runtime/families/arch_glm4_exaone4_olmo2.go"
+  ],
+  "deps_hash": "sha256:c4ee2a0f1124ebb65e94b4af55ef6c1f8e965b4a9c9bed59de5d449aa1b172df",
+  "status": "validated",
+  "validated_at": "24f3f7604",
+  "date": "2026-12-08",
+  "reference": "transformers 5.15.0 float32 (LGAI-EXAONE/EXAONE-4.0-1.2B); tiny golden: refforward v0.22.0 f64, anchored to the transformers 5.15.0 float64 golden, re-derived under 5.16.1 (Exaone4ForCausalLM, tiny random)",
+  "machine": "linux-amd64",
+  "method": "full-forward-oracle",
+  "metrics": {
+    "argmax_pct": 100.0,
+    "cosine_min": 1.0,
+    "cosine_mean": 1.0
+  }
+}

@@ -4,7 +4,7 @@ package cuda
 
 import (
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -38,7 +38,7 @@ func TestSlotAllocation_matchesGranularityForm(t *testing.T) {
 	if _, err := os.Stat(dir + "/model.safetensors"); err != nil {
 		// Stated reason, and it names the remedy. A silent skip here is indistinguishable from a
 		// pass, which is the shape this whole gate exists to reject.
-		t.Skipf("no MoE fixture weights at %s/model.safetensors — run scripts/pin_gemma4_moe_scaled.py "+
+		t.Skipf("no MoE fixture weights at %s/model.safetensors — its generator was removed and is in git history "+
 			"(weights are gitignored; the fixture pins its own sha256)", dir)
 	}
 	slots := 16
@@ -78,7 +78,7 @@ func TestSlotAllocation_matchesGranularityForm(t *testing.T) {
 	for n := range counts {
 		sizes = append(sizes, n)
 	}
-	sort.Ints(sizes)
+	slices.Sort(sizes)
 	for _, n := range sizes {
 		t.Logf("  buffer size %12d B  x%d", n, counts[n])
 	}

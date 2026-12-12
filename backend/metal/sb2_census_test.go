@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,7 +89,7 @@ func readCensusProfiles(t *testing.T) []censusProfile {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	var out []censusProfile
 	for _, p := range paths {
 		b, err := os.ReadFile(p)
@@ -623,7 +622,7 @@ func TestDecodeScratch_handTable(t *testing.T) {
 			u += 10 + k                             // the MoE's uniforms and one a slot
 			return int64(4*f + b + 4*u)
 		}},
-		// gptoss_tiny.gguf (scripts/gptoss_tiny_golden.py): hidden 64, vocab 128, 8 query heads and 2 K/V heads of 8, 4 layers
+		// gptoss_tiny.gguf: hidden 64, vocab 128, 8 query heads and 2 K/V heads of 8, 4 layers
 		// alternating a 4-position window with full attention, each with a sink. Every FFN is a MoE of 4 experts, top 2, width 32, with
 		// no shared expert. Its clamped SwiGLU and biased down run their own kernels, so it has no k-slot rows; its alpha, limit and
 		// bias flag add three uniforms.
@@ -2184,6 +2183,8 @@ func (t *prefillTrace) walk(prefix string, v reflect.Value) {
 			for j := range f.Len() {
 				add(read(f.Index(j)), fmt.Sprintf("%s[%d]", name, j))
 			}
+		case f.Kind() == reflect.Struct && v.Type().Field(i).Anonymous:
+			t.walk(prefix, f)
 		}
 	}
 }

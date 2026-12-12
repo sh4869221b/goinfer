@@ -49,6 +49,12 @@
       "Type": "*cliutil.OnOff"
     },
     {
+      "Name": "flash-decode-hd96",
+      "Usage": "A model with head dimension 96 (Phi-3 mini) decodes on the flash-decode lane, on its hd-96 kernels, instead of the exact attention path; its outputs differ from the exact path's, inside the lane's fidelity gate. On by default at a context of at most 4096, on CUDA past 2048 attended keys and on Metal past 1024 (docs/measurements/fa-hd96-phi3-2026-11-22/README.md, docs/measurements/metal-fa-hd96-phi3-2026-11-23/README.md); --flash-decode-hd96 turns it on at any context, =false off. It costs no memory on CUDA and on Metal about 3.6 MB of attention scratch. No effect at another head dim, on the CPU or on WebGPU.",
+      "DefValue": "false",
+      "Type": "loadflags.givenBool"
+    },
+    {
       "Name": "flash-decode-softcap",
       "Usage": "Off by default. CUDA only: let a model with an attention softcap (Gemma 2) decode on the flash-decode lane, in its capped variant, instead of the exact split-KV lane. Its outputs differ from the exact lane's (docs/measurements/op1o2-fa-softcap-2026-11/README.md); no effect on a model without a softcap or off CUDA.",
       "DefValue": "false",
@@ -62,7 +68,7 @@
     },
     {
       "Name": "kv",
-      "Usage": "KV cache precision: auto (the default: the backend picks; on CUDA f16 for each family group whose quality gate cleared it, f32 for the rest with the reason in the banner (docs/kv-precision-matrix.md names which); f16 on Metal; f32 elsewhere) | f32 (bit-exact) | f16 (lossy, half the KV bytes) | i8 (lossy, about a quarter). An explicit f32, f16 or i8 is delivered or the load refuses and says why (docs/kv-precision-matrix.md): today CUDA has f16 for the families the matrix lists (the llama-, Qwen-, Gemma-, Cohere-, Mistral-, Phi-3-, gpt-oss- and DeepSeek-style ones; Nemotron-H, LFM2, GLM-OCR, Granite and the other residents keep f32) and i8 for the dense llama, Mistral, Qwen2, Qwen3 and Phi-3 families without a sliding window (opt-in, never an auto pick; measured: about f16's quality on a 7B at 8K keys, a measurable loss on a 1.5B at 3.9K; decode up to 28% slower than f16 at short context, prefill near f16's; other families refuse it), an MLA model on Metal keeps an f32 latent, and the CPU cache has f16 and i8 for the families that use the batched attention kernel, MoE included",
+      "Usage": "KV cache precision: auto (the default: the backend picks; on CUDA f16 for each family group whose quality gate cleared it, f32 for the rest with the reason in the banner (docs/kv-precision-matrix.md names which); f16 on Metal; on the CPU f16 for the families that use the batched attention kernel, f32 for the rest; f32 on WebGPU) | f32 (bit-exact) | f16 (lossy, half the KV bytes) | i8 (lossy, about a quarter). An explicit f32, f16 or i8 is delivered or the load refuses and says why (docs/kv-precision-matrix.md): today CUDA has f16 for the families the matrix lists (the llama-, Qwen-, Gemma-, Cohere-, Mistral-, Phi-3-, gpt-oss- and DeepSeek-style ones, and Inkling 2, whose looped Inkling-2-Mini auto also puts on f16; Nemotron-H, LFM2, GLM-OCR, Granite and the other residents keep f32) and i8 for the dense llama, Mistral, Qwen2, Qwen3 and Phi-3 families without a sliding window (opt-in, never an auto pick; measured: about f16's quality on a 7B at 8K keys, a measurable loss on a 1.5B at 3.9K; decode up to 28% slower than f16 at short context, prefill near f16's; other families refuse it), an MLA model on Metal keeps an f32 latent, and the CPU cache has f16 and i8 for the families that use the batched attention kernel, MoE included",
       "DefValue": "auto",
       "Type": "*flag.stringValue"
     },
@@ -74,19 +80,25 @@
     },
     {
       "Name": "moe-cache-experts",
-      "Usage": "run a MoE model whose experts EXCEED VRAM/RAM: routed experts stream host→device per token instead of being held resident, so every expert still executes on the GPU (no CPU offload). Costs a per-token transfer; bit-identical to fully-resident. Off by default — with it off, a model that doesn't fit declines to the CPU path and says why. CUDA and Metal (with no --moe-cache-slots, Metal auto-sizes the slot count from free RAM — audit-metal-2026-09-12.md M-13)",
+      "Usage": "run a MoE model whose experts EXCEED VRAM/RAM: routed experts stream host→device per token instead of being held resident, so every expert still executes on the GPU (no CPU offload). Costs a per-token transfer; bit-identical to fully-resident. On Metal this is the default for a routed MoE whose experts do not fit resident, with the slot count auto-sized from free RAM up to 64 a layer when --moe-cache-slots is not given (a MoE that fits stays resident); --moe-cache-experts=false declines such a model to the CPU path instead. On CUDA it is off by default: a model that doesn't fit declines to the CPU path and says why",
       "DefValue": "false",
-      "Type": "*flag.boolValue"
+      "Type": "loadflags.givenBool"
     },
     {
       "Name": "moe-cache-slots",
-      "Usage": "per-layer expert slots to keep resident for a paged MoE model (CUDA: --moe-cache-experts; Metal: the GOINFER_METAL_MOE_SLOTS env var's replacement). On CUDA this is an UPPER BOUND: the runtime measures free VRAM and lowers it if the request does not fit, logging what it chose (\"C′ cache: … capping to N\"). On Metal an EXPLICIT value here is NOT auto-lowered — the request is used as given, and a model that does not fit at that count declines to the CPU path instead (the load-time memory guard, metal/backend.go). 0 keeps the built-in default: CUDA asks for all and auto-caps; Metal auto-sizes from free RAM ONLY when --moe-cache-experts is also set (audit-metal-2026-09-12.md M-13), else every expert stays resident, unpaged. More slots ⇒ higher LRU hit rate ⇒ fewer per-token transfers, at more memory cost",
+      "Usage": "per-layer expert slots to keep resident for a paged MoE model (CUDA: --moe-cache-experts; Metal: the GOINFER_METAL_MOE_SLOTS env var's replacement). On CUDA this is an UPPER BOUND: the runtime measures free VRAM and lowers it if the request does not fit, logging what it chose (\"C′ cache: … capping to N\"). On Metal an EXPLICIT value here is NOT auto-lowered — the request is used as given, and a model that does not fit at that count declines to the CPU path instead (the load-time memory guard, metal/backend.go). 0 keeps the built-in default: CUDA asks for all and auto-caps; Metal auto-sizes from free RAM, up to 64 a layer, when it pages (--moe-cache-experts, or by default when the experts do not fit resident), else every expert stays resident, unpaged. More slots ⇒ higher LRU hit rate ⇒ fewer per-token transfers, at more memory cost",
       "DefValue": "0",
       "Type": "*flag.intValue"
     },
     {
+      "Name": "moe-cpu-misses",
+      "Usage": "with -moe-cache-experts on CUDA: compute the experts that miss the expert cache on the host CPU while their copies into the cache run behind, instead of waiting for the copies. Faster decode where that wait dominates, at the cost of CPU cores. Tokens can differ from the card's own, and from one run to the next at temperature 0: the CPU rounds its sums differently, and which side computes an expert depends on what the cache already holds (docs/measurements/moe-cpu-misses-2026-12/). int4 SiLU experts only; a load it cannot serve says so and runs without it.",
+      "DefValue": "false",
+      "Type": "*flag.boolValue"
+    },
+    {
       "Name": "moe-experts-unpinned",
-      "Usage": "with -moe-cache-experts on CUDA: upload the expert slots from pageable pages of a packed-experts file written beside the model (unlinked while mapped; not on tmpfs) instead of a pinned host copy. Saves that copy's host memory (about 12 GiB on Gemma 4 26B) and is slower by design: measured 0.82x decode at short context and 0.75x at long on the 26B (docs/measurements/mem10-2026-11/). The fit guard names it when the pinned copy is what does not fit.",
+      "Usage": "with -moe-cache-experts on CUDA: upload the expert slots from pageable pages of a packed-experts file written beside the model (unlinked while mapped; not on tmpfs) instead of a pinned host copy. Saves that copy's host memory (about 12 GiB on Gemma 4 26B) and is slower by design: measured 0.82x decode at short context and 0.75x at long on the 26B (docs/measurements/mem10-2026-11/). The fit guard names it when the pinned copy is what does not fit. An Inkling 2 model loaded from its .giw sidecar uploads from the sidecar's own mapping instead and writes no file: about 0.94x the packed file's decode, with half its file-backed memory and a load of seconds.",
       "DefValue": "false",
       "Type": "*flag.boolValue"
     },
@@ -101,6 +113,12 @@
       "Usage": "On by default; --moe-step=false opts out. Metal only: let a MoE model (Mixtral, Qwen-MoE, GLM-4.5 and other routed-FFN models with or without a shared expert) run concurrent requests in one batched decode step, and prefill prompts shorter than 16 tokens on it. Output is bit-identical either way. Measured 1.49x decode throughput at 4 concurrent requests on a real MoE (Huihui-MoE-5B-A1.7B, M1 Pro). It costs the step's scratch, about 9 MB at a 2,048-wide model. Ignored by the other backends, by dense models, and by a paged MoE",
       "DefValue": "true",
       "Type": "*flag.boolValue"
+    },
+    {
+      "Name": "native-experts",
+      "Usage": "keep a GGUF's low-bit MoE expert tensors (Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S) as the file's own blocks on CPU, CUDA and Metal instead of re-quantizing them to --quant. Default: on for GGUFs that carry supported native low-bit experts (skipped quietly for other sources); pass --native-experts=false to force re-quantization to --quant.",
+      "DefValue": "true",
+      "Type": "loadflags.givenBool"
     },
     {
       "Name": "quant",
@@ -183,6 +201,12 @@
       "Type": "*cliutil.OnOff"
     },
     {
+      "Name": "flash-decode-hd96",
+      "Usage": "A model with head dimension 96 (Phi-3 mini) decodes on the flash-decode lane, on its hd-96 kernels, instead of the exact attention path; its outputs differ from the exact path's, inside the lane's fidelity gate. On by default at a context of at most 4096, on CUDA past 2048 attended keys and on Metal past 1024 (docs/measurements/fa-hd96-phi3-2026-11-22/README.md, docs/measurements/metal-fa-hd96-phi3-2026-11-23/README.md); --flash-decode-hd96 turns it on at any context, =false off. It costs no memory on CUDA and on Metal about 3.6 MB of attention scratch. No effect at another head dim, on the CPU or on WebGPU.",
+      "DefValue": "false",
+      "Type": "loadflags.givenBool"
+    },
+    {
       "Name": "flash-decode-softcap",
       "Usage": "Off by default. CUDA only: let a model with an attention softcap (Gemma 2) decode on the flash-decode lane, in its capped variant, instead of the exact split-KV lane. Its outputs differ from the exact lane's (docs/measurements/op1o2-fa-softcap-2026-11/README.md); no effect on a model without a softcap or off CUDA.",
       "DefValue": "false",
@@ -196,7 +220,7 @@
     },
     {
       "Name": "kv",
-      "Usage": "KV cache precision: auto (the default: the backend picks; on CUDA f16 for each family group whose quality gate cleared it, f32 for the rest with the reason in the banner (docs/kv-precision-matrix.md names which); f16 on Metal; f32 elsewhere) | f32 (bit-exact) | f16 (lossy, half the KV bytes) | i8 (lossy, about a quarter). An explicit f32, f16 or i8 is delivered or the load refuses and says why (docs/kv-precision-matrix.md): today CUDA has f16 for the families the matrix lists (the llama-, Qwen-, Gemma-, Cohere-, Mistral-, Phi-3-, gpt-oss- and DeepSeek-style ones; Nemotron-H, LFM2, GLM-OCR, Granite and the other residents keep f32) and i8 for the dense llama, Mistral, Qwen2, Qwen3 and Phi-3 families without a sliding window (opt-in, never an auto pick; measured: about f16's quality on a 7B at 8K keys, a measurable loss on a 1.5B at 3.9K; decode up to 28% slower than f16 at short context, prefill near f16's; other families refuse it), an MLA model on Metal keeps an f32 latent, and the CPU cache has f16 and i8 for the families that use the batched attention kernel, MoE included (per-model override: --model name=path,kv=…)",
+      "Usage": "KV cache precision: auto (the default: the backend picks; on CUDA f16 for each family group whose quality gate cleared it, f32 for the rest with the reason in the banner (docs/kv-precision-matrix.md names which); f16 on Metal; on the CPU f16 for the families that use the batched attention kernel, f32 for the rest; f32 on WebGPU) | f32 (bit-exact) | f16 (lossy, half the KV bytes) | i8 (lossy, about a quarter). An explicit f32, f16 or i8 is delivered or the load refuses and says why (docs/kv-precision-matrix.md): today CUDA has f16 for the families the matrix lists (the llama-, Qwen-, Gemma-, Cohere-, Mistral-, Phi-3-, gpt-oss- and DeepSeek-style ones, and Inkling 2, whose looped Inkling-2-Mini auto also puts on f16; Nemotron-H, LFM2, GLM-OCR, Granite and the other residents keep f32) and i8 for the dense llama, Mistral, Qwen2, Qwen3 and Phi-3 families without a sliding window (opt-in, never an auto pick; measured: about f16's quality on a 7B at 8K keys, a measurable loss on a 1.5B at 3.9K; decode up to 28% slower than f16 at short context, prefill near f16's; other families refuse it), an MLA model on Metal keeps an f32 latent, and the CPU cache has f16 and i8 for the families that use the batched attention kernel, MoE included (per-model override: --model name=path,kv=…)",
       "DefValue": "auto",
       "Type": "*flag.stringValue"
     },
@@ -208,19 +232,25 @@
     },
     {
       "Name": "moe-cache-experts",
-      "Usage": "run a MoE model whose experts EXCEED VRAM/RAM: routed experts stream host→device per token instead of being held resident, so every expert still executes on the GPU (no CPU offload). Costs a per-token transfer; bit-identical to fully-resident. Off by default — with it off, a model that doesn't fit declines to the CPU path and says why. CUDA and Metal (with no --moe-cache-slots, Metal auto-sizes the slot count from free RAM — audit-metal-2026-09-12.md M-13)",
+      "Usage": "run a MoE model whose experts EXCEED VRAM/RAM: routed experts stream host→device per token instead of being held resident, so every expert still executes on the GPU (no CPU offload). Costs a per-token transfer; bit-identical to fully-resident. On Metal this is the default for a routed MoE whose experts do not fit resident, with the slot count auto-sized from free RAM up to 64 a layer when --moe-cache-slots is not given (a MoE that fits stays resident); --moe-cache-experts=false declines such a model to the CPU path instead. On CUDA it is off by default: a model that doesn't fit declines to the CPU path and says why",
       "DefValue": "false",
-      "Type": "*flag.boolValue"
+      "Type": "loadflags.givenBool"
     },
     {
       "Name": "moe-cache-slots",
-      "Usage": "per-layer expert slots to keep resident for a paged MoE model (CUDA: --moe-cache-experts; Metal: the GOINFER_METAL_MOE_SLOTS env var's replacement). On CUDA this is an UPPER BOUND: the runtime measures free VRAM and lowers it if the request does not fit, logging what it chose (\"C′ cache: … capping to N\"). On Metal an EXPLICIT value here is NOT auto-lowered — the request is used as given, and a model that does not fit at that count declines to the CPU path instead (the load-time memory guard, metal/backend.go). 0 keeps the built-in default: CUDA asks for all and auto-caps; Metal auto-sizes from free RAM ONLY when --moe-cache-experts is also set (audit-metal-2026-09-12.md M-13), else every expert stays resident, unpaged. More slots ⇒ higher LRU hit rate ⇒ fewer per-token transfers, at more memory cost",
+      "Usage": "per-layer expert slots to keep resident for a paged MoE model (CUDA: --moe-cache-experts; Metal: the GOINFER_METAL_MOE_SLOTS env var's replacement). On CUDA this is an UPPER BOUND: the runtime measures free VRAM and lowers it if the request does not fit, logging what it chose (\"C′ cache: … capping to N\"). On Metal an EXPLICIT value here is NOT auto-lowered — the request is used as given, and a model that does not fit at that count declines to the CPU path instead (the load-time memory guard, metal/backend.go). 0 keeps the built-in default: CUDA asks for all and auto-caps; Metal auto-sizes from free RAM, up to 64 a layer, when it pages (--moe-cache-experts, or by default when the experts do not fit resident), else every expert stays resident, unpaged. More slots ⇒ higher LRU hit rate ⇒ fewer per-token transfers, at more memory cost",
       "DefValue": "0",
       "Type": "*flag.intValue"
     },
     {
+      "Name": "moe-cpu-misses",
+      "Usage": "with -moe-cache-experts on CUDA: compute the experts that miss the expert cache on the host CPU while their copies into the cache run behind, instead of waiting for the copies. Faster decode where that wait dominates, at the cost of CPU cores. Tokens can differ from the card's own, and from one run to the next at temperature 0: the CPU rounds its sums differently, and which side computes an expert depends on what the cache already holds (docs/measurements/moe-cpu-misses-2026-12/). int4 SiLU experts only; a load it cannot serve says so and runs without it.",
+      "DefValue": "false",
+      "Type": "*flag.boolValue"
+    },
+    {
       "Name": "moe-experts-unpinned",
-      "Usage": "with -moe-cache-experts on CUDA: upload the expert slots from pageable pages of a packed-experts file written beside the model (unlinked while mapped; not on tmpfs) instead of a pinned host copy. Saves that copy's host memory (about 12 GiB on Gemma 4 26B) and is slower by design: measured 0.82x decode at short context and 0.75x at long on the 26B (docs/measurements/mem10-2026-11/). The fit guard names it when the pinned copy is what does not fit.",
+      "Usage": "with -moe-cache-experts on CUDA: upload the expert slots from pageable pages of a packed-experts file written beside the model (unlinked while mapped; not on tmpfs) instead of a pinned host copy. Saves that copy's host memory (about 12 GiB on Gemma 4 26B) and is slower by design: measured 0.82x decode at short context and 0.75x at long on the 26B (docs/measurements/mem10-2026-11/). The fit guard names it when the pinned copy is what does not fit. An Inkling 2 model loaded from its .giw sidecar uploads from the sidecar's own mapping instead and writes no file: about 0.94x the packed file's decode, with half its file-backed memory and a load of seconds.",
       "DefValue": "false",
       "Type": "*flag.boolValue"
     },
@@ -235,6 +265,12 @@
       "Usage": "On by default; --moe-step=false opts out. Metal only: let a MoE model (Mixtral, Qwen-MoE, GLM-4.5 and other routed-FFN models with or without a shared expert) run concurrent requests in one batched decode step, and prefill prompts shorter than 16 tokens on it. Output is bit-identical either way. Measured 1.49x decode throughput at 4 concurrent requests on a real MoE (Huihui-MoE-5B-A1.7B, M1 Pro). It costs the step's scratch, about 9 MB at a 2,048-wide model. Ignored by the other backends, by dense models, and by a paged MoE",
       "DefValue": "true",
       "Type": "*flag.boolValue"
+    },
+    {
+      "Name": "native-experts",
+      "Usage": "keep a GGUF's low-bit MoE expert tensors (Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S) as the file's own blocks on CPU, CUDA and Metal instead of re-quantizing them to --quant. Default: on for GGUFs that carry supported native low-bit experts (skipped quietly for other sources); pass --native-experts=false to force re-quantization to --quant.",
+      "DefValue": "true",
+      "Type": "loadflags.givenBool"
     },
     {
       "Name": "quant",

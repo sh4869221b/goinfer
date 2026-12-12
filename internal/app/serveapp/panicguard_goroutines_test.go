@@ -5,14 +5,16 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/townsendmerino/goinfer/internal/app/loadflags"
+	"github.com/townsendmerino/goinfer/internal/app/serveapp/streamframe"
 )
 
 // A load that panics from the web UI ends in an error event on that load's stream, releases the single-flight, and leaves the server
@@ -32,7 +34,7 @@ func TestPanicGuard_webLoadPanicIsAnErrorEventAndTheServerKeepsServing(t *testin
 			var counts []int
 			counts[len(spec.name)]++ // a bug in the loader: index out of range
 		}
-		return &loadedModel{name: spec.name}, nil
+		return &loadedModel{modelIdentity: modelIdentity{name: spec.name}}, nil
 	}
 
 	evs := readLoadEvents(t, postLoad(s, context.Background(), p).Body)
@@ -48,20 +50,30 @@ func TestPanicGuard_webLoadPanicIsAnErrorEventAndTheServerKeepsServing(t *testin
 	}
 }
 
+// panicWriter is a ResponseWriter whose write panics.
+type panicWriter struct{ http.ResponseWriter }
+
+func (panicWriter) Write([]byte) (int, error) { panic("write") }
+
+// panicTower is a vision tower whose free panics.
+type panicTower struct{ visionTower }
+
+func (panicTower) Close() { panic("tower close") }
+
 // An SSE heartbeat whose write panics ends without taking the process down, and its stop still returns.
 func TestPanicGuard_sseHeartbeatPanicEndsTheHeartbeatOnly(t *testing.T) {
-	old := sseHeartbeatInterval
-	sseHeartbeatInterval = time.Millisecond
-	t.Cleanup(func() { sseHeartbeatInterval = old })
-	stop := sseHeartbeat(&sseWriter{}) // no ResponseWriter: the first ping dereferences nil
+	old := streamframe.HeartbeatInterval
+	streamframe.HeartbeatInterval = time.Millisecond
+	t.Cleanup(func() { streamframe.HeartbeatInterval = old })
+	stop := sseHeartbeat(streamframe.NewSSEWriterRaw(panicWriter{}, nil))
 	time.Sleep(20 * time.Millisecond)
 	stop()
 }
 
 // A drain whose checkpoint or free panics closes its done channel and leaves the model marked draining.
 func TestPanicGuard_startDrainPanicKeepsTheModelMarkedDraining(t *testing.T) {
-	s := &server{cfg: config{sessionDir: t.TempDir(), kvSessions: 1}}
-	lm := &loadedModel{name: "m"} // no session LRU: the checkpoint dereferences nil
+	s := &server{}
+	lm := &loadedModel{modelIdentity: modelIdentity{name: "m"}, modelModalities: modelModalities{vision: panicTower{}}}
 	select {
 	case <-s.startDrain(lm, nil, true):
 	case <-time.After(10 * time.Second):
@@ -77,9 +89,8 @@ func TestPanicGuard_startDrainPanicKeepsTheModelMarkedDraining(t *testing.T) {
 
 // goroutineGuardExempt names the functions in this package whose `go func` literals take no panic guard. None runs request work.
 var goroutineGuardExempt = map[string]string{
-	"startAdminSocket":    "serves the admin socket's own http.Server, whose handlers net/http recovers",
 	"startHaltSignalLoop": "the SIGUSR1/SIGUSR2 loop: process control, not request work",
-	"Main":                "the shutdown signal handlers: they end the process on purpose",
+	"watchShutdown":       "the shutdown signal handlers: they end the process on purpose",
 }
 
 // Every `go func` literal in the package's non-test files defers a recover as one of its top-level statements: a deferred func
@@ -128,7 +139,7 @@ func TestPanicGuard_everyGoFuncLiteralDefersARecover(t *testing.T) {
 			})
 		}
 	}
-	sort.Strings(missing)
+	slices.Sort(missing)
 	for _, m := range missing {
 		t.Errorf("%s: a `go func` with no deferred recover; defer one of panicguard.go's recover* functions, or a func literal that recovers", m)
 	}

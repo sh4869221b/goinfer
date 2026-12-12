@@ -39,9 +39,9 @@ func TestLagunaReal_gate(t *testing.T) {
 	}
 	defer m.Close()
 
-	a := m.w.arch
-	if a.Name != "laguna" || a.laguna == nil {
-		t.Fatalf("arch = %q (laguna=%v), want laguna", a.Name, a.laguna != nil)
+	a := m.w.Arch
+	if a.Name != "laguna" || a.Laguna == nil {
+		t.Fatalf("arch = %q (laguna=%v), want laguna", a.Name, a.Laguna != nil)
 	}
 	if a.NumLayers != 40 || a.HiddenDim != 2048 || a.HeadDim != 128 || a.NumKVHeads != 8 {
 		t.Errorf("geometry = %dL/%dh/hd%d/kv%d, want 40/2048/128/8",
@@ -53,17 +53,17 @@ func TestLagunaReal_gate(t *testing.T) {
 	// A uniform-head reader loads both at 48 and silently mis-shapes 30 of 40 layers.
 	full, sliding := 0, 0
 	for i := range a.NumLayers {
-		if a.isGlobalLayer(i) {
+		if a.IsGlobalLayer(i) {
 			full++
 		} else {
 			sliding++
 		}
 		wantHeads := 64
-		if a.isGlobalLayer(i) {
+		if a.IsGlobalLayer(i) {
 			wantHeads = 48
 		}
-		if got := a.headsAt(i); got != wantHeads {
-			t.Fatalf("headsAt(%d) = %d, want %d (global=%v)", i, got, wantHeads, a.isGlobalLayer(i))
+		if got := a.HeadsAt(i); got != wantHeads {
+			t.Fatalf("headsAt(%d) = %d, want %d (global=%v)", i, got, wantHeads, a.IsGlobalLayer(i))
 		}
 		if got := m.w.Layers[i].QProj.Rows(); got != wantHeads*a.HeadDim {
 			t.Fatalf("layer %d q_proj rows = %d, want %d", i, got, wantHeads*a.HeadDim)
@@ -178,10 +178,9 @@ func TestLagunaReal_gate(t *testing.T) {
 	}
 }
 
-// TestLagunaReal_oracle is the T3 numeric row: the released bf16 weights matched against an HF bf16 forward
-// of the SAME weights, pinned offline via scripts/pin_sequential_oracle.py (accelerate disk offload, so the
-// reference and goinfer are never resident at the same instant). TestLagunaReal_gate above is coherence-only
-// by design.
+// TestLagunaReal_oracle is the numeric row: the released weights matched against a float64 reference forward (refforward) of
+// the same weights; the fixture is a go:generate line in refforward_goldens_realckpt_test.go. TestLagunaReal_gate above is
+// coherence-only by design.
 //
 // It runs int8, NOT int4: the int4 gate had a reproducible near-tie divergence at continuation[3] that is gone
 // at int8, and int8 fits this box's RAM. Evidence: docs/measurements/int4-neartie-laguna-qwen38-2026-09-18.md.
@@ -190,6 +189,6 @@ func TestLagunaReal_gate(t *testing.T) {
 func TestLagunaReal_oracle(t *testing.T) {
 	testgate.RequireHeavy(t)
 	ckpt := assetPath(t, "GOINFER_LAGUNA_XS2")
-	realLogitOracleQuant(t, ckpt, "../testdata/laguna_real_golden.json", "laguna", "laguna",
-		"HF bf16 (poolside Laguna-XS.2, 33B-A3B; full model via accelerate disk offload; int8 weights, f32 activations)", "int8")
+	realLogitOracleQuant(t, ckpt, "../testdata/laguna_real_golden.json.gz", "laguna", "laguna",
+		"refforward float64 (poolside Laguna-XS.2, 33B-A3B; int8 weights, f32 activations)", "int8")
 }

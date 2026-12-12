@@ -34,8 +34,8 @@ func (s *server) haltState() *haltInfo { return s.halted.Load() }
 // halt reasons.
 func (s *server) halt(reason, trigger string) (quiescedIn time.Duration) {
 	s.halted.Store(&haltInfo{reason: reason, at: time.Now(), trigger: trigger})
-	n := s.gens.cancelAll(reason)
-	quiescedIn = s.gens.waitEmpty(30 * time.Second)
+	n := s.gens.CancelAll(reason)
+	quiescedIn = s.gens.WaitEmpty(30 * time.Second)
 	fmt.Fprintf(os.Stderr, "halt: %s (trigger=%s reason=%q, cancelled %d generation(s), quiesced in %s)\n",
 		trigger, trigger, reason, n, quiescedIn)
 	if s.cfg.haltExitCode != 0 {
@@ -60,22 +60,26 @@ func (s *server) resume(trigger string) {
 // this: an operator must always be able to resume a halted server and check its status.
 func (s *server) haltGate(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if hi := s.haltState(); hi != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "halted", "reason": hi.reason})
-			return
-		}
-		// A second, independent condition at this same chokepoint (swapguard.go).
-		// Unlike a halt, a tripped swap guard never cancels anything already running; it only refuses NEW admissions, so
-		// this check does not touch s.gens.
-		if s.swapGuardTripped.Load() {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-				"error":  "halted",
-				"reason": "swap guard tripped: swap grew past the guard threshold; refusing new requests until it recovers",
-			})
+		if reason, refusing := haltRefusal(s.haltState(), s.swapGuardTripped.Load()); refusing {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "halted", "reason": reason})
 			return
 		}
 		h(w, r)
 	}
+}
+
+// haltRefusal says why the generation routes refuse new work, given the halt state and whether the swap guard is tripped
+// (swapguard.go); refusing is false when they accept it. A halt's reason comes first. haltGate answers 503 with it and
+// /health's status follows it, so the two cannot disagree. A tripped guard refuses new admissions only: unlike a halt
+// it cancels nothing that is running.
+func haltRefusal(hi *haltInfo, swapGuardTripped bool) (reason string, refusing bool) {
+	if hi != nil {
+		return hi.reason, true
+	}
+	if swapGuardTripped {
+		return "swap guard tripped: swap grew past the guard threshold; refusing new requests until it recovers", true
+	}
+	return "", false
 }
 
 type adminHaltReq struct {
@@ -106,8 +110,9 @@ func (s *server) handleAdminResume(w http.ResponseWriter, r *http.Request) {
 }
 
 // haltFilePoller watches cfg.haltFile every 250ms: present => halted, absent => resumed, so a supervisor can halt
-// goinfer with `touch`/`rm` and no HTTP call, socket or signal. It acts only on the RISING/FALLING edge of the file's
-// presence, so a long halt does not re-run cancelAll (a no-op, but a noisy log line) every tick. Runs until stop is
+// goinfer with `touch`/`rm` and no HTTP call, socket or signal. While the file exists it is the standing authority: a
+// tick that finds the server running (an admin resume, a signal) halts it again; a tick that finds it already halted
+// does nothing, so a long halt does not re-run cancelAll every tick. Removing the file resumes. Runs until stop is
 // closed; started from main only when -halt-file is set.
 func haltFilePoller(s *server, path string, stop <-chan struct{}) {
 	present := false
@@ -120,15 +125,13 @@ func haltFilePoller(s *server, path string, stop <-chan struct{}) {
 		case <-t.C:
 			_, err := os.Stat(path)
 			now := err == nil
-			if now == present {
-				continue
-			}
-			present = now
-			if present {
+			switch {
+			case now && s.haltState() == nil:
 				s.halt("halt file", "halt file")
-			} else {
+			case !now && present:
 				s.resume("halt file")
 			}
+			present = now
 		}
 	}
 }

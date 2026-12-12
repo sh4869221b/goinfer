@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -68,8 +67,7 @@ func TestQwen35ResidentParity(t *testing.T) {
 		}
 	}
 	if !ran {
-		t.Skip("no qwen3_5 fixture anywhere (model.safetensors is gitignored for both — run " +
-			"scripts/pin_qwen3_5_forward.py [--moe] or set GOINFER_DNET_CKPT)")
+		t.Skip("no qwen3_5 fixture ran (restore the committed fixtures in decoder/testdata or set GOINFER_DNET_CKPT)")
 	}
 }
 
@@ -176,7 +174,7 @@ func residentParityWebGPU(t *testing.T, ckpt string, o decoder.Options) deltaNet
 			t.Fatalf("resident forward[%d]: %v", i, err)
 		}
 		if len(firstRun) < 16 {
-			firstRun = append(firstRun, append([]float32(nil), lr...))
+			firstRun = append(firstRun, slices.Clone(lr))
 		}
 		if argmaxF(lc) == argmaxF(lr) {
 			agree++
@@ -318,7 +316,7 @@ func olmo3GQAFixture(t *testing.T) string {
 			names = append(names, name)
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	out := map[string]any{}
 	var data []byte
 	for _, name := range names {

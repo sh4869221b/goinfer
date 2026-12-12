@@ -5,6 +5,7 @@ package gpudev
 import (
 	"fmt"
 	"runtime"
+	"unsafe"
 
 	gc "github.com/eitamring/gocudrv/cuda"
 	"github.com/eitamring/gocudrv/cudaresult"
@@ -74,6 +75,36 @@ func (ev Event) Sync() error {
 	return ev.e.Synchronize(bg)
 }
 
+// DownloadAsync enqueues a D2H copy of n bytes from src at its bind offset into the pinned dst on THIS queue's stream.
+// Stream-ordered: synchronize an Event recorded after this call (or the queue) before reading dst.Slice() on the host.
+func (q Queue) DownloadAsync(dst *HostBuffer[uint8], src Buffer, n int) error {
+	if src.b == nil {
+		return fmt.Errorf("cuda: DownloadAsync from a nil or mapped-host buffer")
+	}
+	if q.s == nil {
+		return fmt.Errorf("cuda: DownloadAsync on a queue with no stream")
+	}
+	if dst == nil || dst.h == nil {
+		return fmt.Errorf("cuda: DownloadAsync into a nil pinned buffer")
+	}
+	if n <= 0 {
+		return nil
+	}
+	if n > dst.Len() {
+		return fmt.Errorf("cuda: DownloadAsync of %d bytes overruns a %d-byte pinned buffer", n, dst.Len())
+	}
+	if got, want := src.bytes(), uint64(src.off)+uint64(n); got < want {
+		return fmt.Errorf("cuda: DownloadAsync of %d bytes at offset %d overruns a %d-byte buffer", n, src.off, got)
+	}
+	s := dst.h.Slice()
+	dptr := src.b.DevicePtr() + cudasys.CUdeviceptr(src.off)
+	err := q.d.onThread(func(drv *cudasys.Driver) error {
+		return cudaresult.MemcpyDtoHAsync(drv, &s[0], dptr, uint64(n), q.s.Raw())
+	})
+	runtime.KeepAlive(dst)
+	return err
+}
+
 // UploadAsyncAt enqueues an H2D copy of n bytes from the pinned src at srcOff into dst at its bind
 // offset, on THIS queue's stream, and returns without synchronizing.
 //
@@ -119,6 +150,36 @@ func (q Queue) UploadAsyncAt(dst Buffer, src *HostBuffer[uint8], srcOff, n int) 
 	return err
 }
 
+// UploadPageableAsync enqueues an H2D copy of src (ordinary, pageable host memory) into dst at its bind offset on q's stream, with
+// the driver call made on the calling thread (no hop to gocudrv's command thread). Stream order puts it after every launch already
+// queued on q and before every later one. The driver stages a pageable source before it returns (it may wait for q's queued work to
+// do so), so src may be reused as soon as the call returns. A reader of dst on another queue is the caller's to order.
+func UploadPageableAsync[T Scalar](q Queue, dst Buffer, src []T) error {
+	if dst.b == nil {
+		return fmt.Errorf("cuda: UploadPageableAsync into a nil or mapped-host buffer")
+	}
+	if q.s == nil {
+		return fmt.Errorf("cuda: UploadPageableAsync on a queue with no stream")
+	}
+	if len(src) == 0 {
+		return nil
+	}
+	var z T
+	nb := len(src) * int(unsafe.Sizeof(z))
+	if got, want := dst.bytes(), uint64(dst.off)+uint64(nb); got < want {
+		return fmt.Errorf("cuda: UploadPageableAsync of %d bytes at offset %d overruns a %d-byte buffer", nb, dst.off, got)
+	}
+	dptr := dst.b.DevicePtr() + cudasys.CUdeviceptr(dst.off)
+	if TraceForTest != nil {
+		TraceForTest(TraceEvent{Op: TraceUploadAsync, Dst: uint64(dptr), Bytes: nb})
+	}
+	err := q.d.onThread(func(drv *cudasys.Driver) error {
+		return cudaresult.MemcpyHtoDAsync(drv, dptr, (*byte)(unsafe.Pointer(&src[0])), uint64(nb), q.s.Raw())
+	})
+	runtime.KeepAlive(src)
+	return err
+}
+
 // UploadAsyncAtFrom is UploadAsyncAt for a MappedHostBuffer source instead of a HostBuffer —
 // the same stream-ordered offset H2D, working from either of MappedHostBuffer's two origins
 // (NewMappedHostBuffer's own allocation, or RegisterMappedHostBuffer's caller-owned pin). Added
@@ -151,7 +212,7 @@ func (q Queue) UploadAsyncAtFrom(dst Buffer, src *MappedHostBuffer, srcOff, n in
 	}
 	dptr := dst.b.DevicePtr() + cudasys.CUdeviceptr(dst.off)
 	if TraceForTest != nil {
-		TraceForTest(TraceEvent{Op: TraceUploadAsync, Dst: uint64(dptr), Bytes: n})
+		TraceForTest(TraceEvent{Op: TraceUploadAsync, Dst: uint64(dptr), Bytes: n, Pageable: src.Buffer() == (Buffer{})})
 	}
 	err := q.d.onThread(func(drv *cudasys.Driver) error {
 		return cudaresult.MemcpyHtoDAsync(drv, dptr, &s[srcOff], uint64(n), q.s.Raw())

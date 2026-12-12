@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -55,7 +56,7 @@ func TestMetalEmbedScale_forwardMatchesForwardEmb(t *testing.T) {
 	H, _, _, _, _, _, _ := m.Dims()
 
 	const id, pos = 42, 0
-	viaID := append([]float32(nil), r.Forward(id, pos)...)
+	viaID := slices.Clone(r.Forward(id, pos))
 	emb := make([]float32, H)
 	prodEmbedRow(r, id, emb)
 	viaEmb := r.ForwardEmb(emb, pos)
@@ -96,8 +97,8 @@ func TestMetalEmbedScale_forwardMatchesForwardEmb(t *testing.T) {
 // investigation.
 //
 // Runs on every `go test` for the two COMMITTED models (mixtral-tiny, llama-attnfa-tiny). gemma4-dense-scaled (449 MB) is not
-// committed (over GitHub's practical push limit): it is a local-only fixture regenerated deterministically by
-// `scripts/pin_gemma4_dense_scaled.py`, and when it is absent this test skips it and still checks the other two (keyed
+// committed (over GitHub's practical push limit): it is a local-only fixture whose deterministic generator was
+// removed (git history: `scripts/pin_gemma4_dense_scaled.py`), and when it is absent this test skips it and still checks the other two (keyed
 // comparison, not positional).
 //
 // Coverage (by fixture construction: the body hashes logits and asserts no dispatch): mixtral-tiny is full-causal (attention
@@ -121,7 +122,7 @@ func TestMetalSnapshotGolden(t *testing.T) {
 		// R2: attention_fa, DEFAULT ON past attnFADepthFloor=1024 (metal/model.go). Every other
 		// fixture here has head_dim != 128 (mixtral-tiny: 8, gemma4-dense-scaled: 256), so
 		// canUseAttnFA's hd==128 guard declines on both, regardless of depth — neither can ever
-		// cover this kernel. llama-attnfa-tiny (scripts/pin_llama_attnfa_tiny.py) is a plain dense
+		// cover this kernel. llama-attnfa-tiny is a plain dense
 		// GQA Llama shaped to clear every other guard too (no sandwich/postOnly/parallelBlock/
 		// attnSink/kvI8/lora/MoE/DeltaNet/qGate/window — see canUseAttnFA). Checkpoints straddle
 		// the floor exactly: curNKeys = pos+1, so pos=1022 (curNKeys=1023) is the last declining
@@ -136,12 +137,12 @@ func TestMetalSnapshotGolden(t *testing.T) {
 	skipped := 0
 	for _, mm := range models {
 		name := filepath.Base(mm.dir)
-		// gemma4-dense-scaled (449 MB) is NOT committed (over GitHub's practical push limit); scripts/pin_gemma4_dense_scaled.py
-		// (deterministic, seed 0) regenerates it, and every other consumer of it skips gracefully when it is absent. Skipping one model
+		// gemma4-dense-scaled (449 MB) is NOT committed (over GitHub's practical push limit) and its generator
+		// was removed, and every other consumer of it skips gracefully when it is absent. Skipping one model
 		// here must not cost the other (committed, always-available) fixtures' coverage: see the schema-tolerant comparison below, keyed
 		// by (Model,Quant,Depth) rather than positional/count equality.
 		if _, err := os.Stat(mm.dir + "/model.safetensors"); err != nil {
-			t.Logf("skip %s: no fixture (%v) — run scripts/pin_gemma4_dense_scaled.py to regenerate it locally", name, err)
+			t.Logf("skip %s: no fixture (%v) — copy it from a machine that has it", name, err)
 			skipped++
 			continue
 		}

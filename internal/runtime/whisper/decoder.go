@@ -10,10 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg/elem"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 )
 
 // Config is the decoder's shape, read from the checkpoint's config.json.
@@ -66,8 +68,8 @@ type Decoder struct {
 	tsDefect   int // a planted timestamp or long-form defect (timestamps_test.go)
 	condDefect int // a planted conditioning defect (policy_test.go)
 	// st is the checkpoint: an F32 tensor is a view into its mapping, so the decoder holds the file until Close, the
-	// mapping's only release (aikit embed.SafetensorsFile.Close).
-	st     *embed.SafetensorsFile
+	// mapping's only release (aikit safetensors.SafetensorsFile.Close).
+	st     *safetensors.SafetensorsFile
 	closed bool
 }
 
@@ -101,11 +103,11 @@ func Load(dir string) (*Decoder, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	var st *embed.SafetensorsFile
+	var st *safetensors.SafetensorsFile
 	if idx := filepath.Join(dir, "model.safetensors.index.json"); fileExists(idx) {
-		st, err = embed.OpenSafetensorsShardedMmap(idx)
+		st, err = safetensors.OpenSafetensorsShardedMmap(idx)
 	} else {
-		st, err = embed.OpenSafetensorsMmap(filepath.Join(dir, "model.safetensors"))
+		st, err = safetensors.OpenSafetensorsMmap(filepath.Join(dir, "model.safetensors"))
 	}
 	if err != nil {
 		return nil, err
@@ -197,7 +199,7 @@ func (s *State) Clone() *State {
 	c := *s
 	c.selfK, c.selfV = make([][]float32, len(s.selfK)), make([][]float32, len(s.selfV))
 	for i := range s.selfK {
-		c.selfK[i], c.selfV[i] = append([]float32(nil), s.selfK[i]...), append([]float32(nil), s.selfV[i]...)
+		c.selfK[i], c.selfV[i] = slices.Clone(s.selfK[i]), slices.Clone(s.selfV[i])
 	}
 	return &c
 }
@@ -239,7 +241,7 @@ func (s *State) Forward(tokens []int, all bool) ([][]float32, error) {
 	for li := range d.layers {
 		l := &d.layers[li]
 		// causal self-attention over every token so far, this request's included
-		h := append([]float32(nil), x...)
+		h := slices.Clone(x)
 		layerNorm(h, l.saLnW, l.saLnB, m, D)
 		q := linear(h, l.qW, l.qB, m, D, D)
 		k, v := linear(h, l.kW, nil, m, D, D), linear(h, l.vW, l.vB, m, D, D)
@@ -279,7 +281,7 @@ func (s *State) Forward(tokens []int, all bool) ([][]float32, error) {
 	head := d.embed
 	if d.defect == defectUntiedHead {
 		head = d.pos // a different matrix of the wrong size: only the shape-compatible rows are read, so the test sees it
-		head = append(append([]float32(nil), head...), make([]float32, len(d.embed)-len(head))...)
+		head = append(slices.Clone(head), make([]float32, len(d.embed)-len(head))...)
 	}
 	flat := make([]float32, nOut*c.Vocab)
 	linalg.MatmulBT(rows, head, flat, nOut, D, c.Vocab)
@@ -315,10 +317,8 @@ func attendCross(q []float32, kh, vt [][]float32, m, n, heads, hd int) []float32
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, max(1, runtime.GOMAXPROCS(0)))
 	for h := range heads {
-		wg.Add(1)
 		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			defer func() { <-sem }()
 			off := h * hd
 			qh := make([]float32, m*hd)
@@ -329,14 +329,14 @@ func attendCross(q []float32, kh, vt [][]float32, m, n, heads, hd int) []float32
 			linalg.MatmulBT(qh, kh[h], sc, m, hd, n)
 			for i := range m {
 				row := sc[i*n : (i+1)*n]
-				linalg.SoftmaxRowContractInto(row, row)
+				elem.SoftmaxRowContractInto(row, row)
 			}
 			ctx := make([]float32, m*hd)
 			linalg.MatmulBT(sc, vt[h], ctx, m, n, hd)
 			for i := range m {
 				copy(out[i*D+off:i*D+off+hd], ctx[i*hd:(i+1)*hd])
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	return out

@@ -16,7 +16,7 @@
 //     WorstCasePrompts gives the prompt count that excludes it.
 //   - Prompt sets are hashed (PromptSetHash), so a reference is never scored against logits for different text.
 //
-// Sizing is scripts/power.py's job (its `fidelity` subcommand uses the same formulas as this package).
+// Sizing is `go run ./cmd/repotool power`'s job (its `fidelity` subcommand uses the same formulas as this package).
 package fidelity
 
 import (
@@ -28,7 +28,7 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"sort"
+	"slices"
 )
 
 // Position is one scored continuation position of one arm against the reference.
@@ -281,7 +281,7 @@ func WritePositions(w io.Writer, cells []Cell) error {
 	for _, c := range cells {
 		names = append(names, c.Name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	byName := map[string]Cell{}
 	for _, c := range cells {
 		byName[c.Name] = c

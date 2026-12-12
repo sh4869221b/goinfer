@@ -5,16 +5,17 @@
     "quant"
   ],
   "own": [
-    "decoder/arch_olmo3.go"
+    "internal/runtime/families/arch_olmo3.go",
+    "decoder/config/config_llama.go"
   ],
   "programs": [
     "testdata/olmo3-tiny"
   ],
-  "deps_hash": "sha256:a5175a8b65d479aa9be884f7813fca62634a4c0161a1e726d25833f41a5eeff5",
+  "deps_hash": "sha256:319e291f5a1d3b9eaf0b4d758984fe6a239c9f6e13939b8840f1e7716fd01c7c",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (allenai/Olmo-3-7B-Think, Olmo3ForCausalLM)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (allenai/Olmo-3-7B-Think, Olmo3ForCausalLM)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

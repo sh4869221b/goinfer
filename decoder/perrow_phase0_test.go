@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"sort"
+	"slices"
 	"testing"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 // TestPerRowScalePhase0 is §7's cheap gate: measure how much PER-ROW int4 scales (one scale per output
@@ -101,7 +101,7 @@ func TestPerRowScalePhase0(t *testing.T) {
 	for n := range byType {
 		names = append(names, n)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 
 	t.Logf("§7 Phase 0 — sym int4 weight reconstruction, per-row vs per-group (%s)", path)
 	t.Logf("%-6s %-4s %-11s %-13s %-15s", "type", "n", "grp/sym", "row/sym (×)", "row/symmse (×)")

@@ -1,3 +1,5 @@
+//go:build darwin
+
 package metal
 
 import (
@@ -5,7 +7,6 @@ import (
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 
 	gpu "github.com/townsendmerino/goinfer/backend/metal/internal/gpudev"
-	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/internal/runtime/logs"
 )
 
@@ -14,9 +15,20 @@ import (
 // ones, copied on the device after the executor has drained. A load the memory guard cannot also fit it into keeps none, and the
 // slot has no checkpoint to restore.
 
+// recurrentCkpt is the resident's recurrent checkpoint state: its buffers, the save copies (live into checkpoint) and the restore
+// copies against the bound slot (bindCheckpoint), the slot it was saved on (-1: none saved), the checkpoint's bytes (0: none kept),
+// and why a load kept none.
+type recurrentCkpt struct {
+	ckptBufs              []Buffer
+	ckptSave, ckptRestore []gpu.DeviceCopy
+	ckptSlot              int
+	ckptBytes             int64
+	ckptDeclined          string
+}
+
 // ckptFits reports whether the guard's budget holds the load's need plus the checkpoint's bytes (residentMemoryDecline's quantities,
 // not the OS's account of free memory), and why not. A variable so a test can stand in a machine with no room.
-var ckptFits = func(m *decoder.Model, plan metalCtxPlan, bytes int64) (bool, string) {
+var ckptFits = func(m residentModel, plan metalCtxPlan, bytes int64) (bool, string) {
 	need := residentNeedBytes(m, plan)
 	budget, ok := residentBudget()
 	if need <= 0 || !ok {
@@ -30,8 +42,10 @@ var ckptFits = func(m *decoder.Model, plan metalCtxPlan, bytes int64) (bool, str
 
 // allocRecurrentCheckpoint allocates the checkpoint once the resident is built. It keeps none, and says why on stderr, when the
 // memory guard's budget cannot also hold it.
-func (r *resident) allocRecurrentCheckpoint(m *decoder.Model, plan metalCtxPlan) {
-	if !r.recurrentModel() {
+func (r *resident) allocRecurrentCheckpoint(m residentModel, plan metalCtxPlan) {
+	// A model with a short-conv layer keeps none: memprice.RecurrentCheckpointBuffers prices no short-conv window, and a copy of the
+	// other layers' state alone would not restore the sequence.
+	if r.dnet == nil && r.mamba == nil || r.sconv != nil {
 		return
 	}
 	bytes := metalRecurrentSlotBytes(m)

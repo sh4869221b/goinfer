@@ -7,8 +7,9 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/aikit/v2/safetensors"
+	"github.com/townsendmerino/goinfer/internal/runtime/giwcodec"
 )
 
 // TestLoadFusedExperts_perExpertSlicing exercises loadFusedExperts directly
@@ -47,7 +48,7 @@ func TestLoadFusedExperts_perExpertSlicing(t *testing.T) {
 		"down_proj":    {[]int{nExpert, hidden, inter}, dnData},
 	})
 
-	st, err := embed.OpenSafetensors(path)
+	st, err := safetensors.OpenSafetensors(path)
 	if err != nil {
 		t.Fatalf("OpenSafetensors: %v", err)
 	}
@@ -109,7 +110,7 @@ func TestLoadFusedExperts_shapeMismatch(t *testing.T) {
 		"down_proj":    {[]int{nExpert, hidden, inter}, make([]float32, nExpert*hidden*inter)},
 	})
 
-	st, err := embed.OpenSafetensors(path)
+	st, err := safetensors.OpenSafetensors(path)
 	if err != nil {
 		t.Fatalf("OpenSafetensors: %v", err)
 	}
@@ -146,10 +147,10 @@ func TestLoadFusedExperts_transposedLayoutGivesTheRowLayout(t *testing.T) {
 			}
 		}
 	}
-	open := func(name string, gu, dn stTensor) *embed.SafetensorsFile {
+	open := func(name string, gu, dn stTensor) *safetensors.SafetensorsFile {
 		path := filepath.Join(t.TempDir(), name+".safetensors")
 		writeSafetensors(t, path, map[string]stTensor{"gate_up_proj": gu, "down_proj": dn})
-		st, err := embed.OpenSafetensors(path)
+		st, err := safetensors.OpenSafetensors(path)
 		if err != nil {
 			t.Fatalf("OpenSafetensors: %v", err)
 		}
@@ -160,7 +161,7 @@ func TestLoadFusedExperts_transposedLayoutGivesTheRowLayout(t *testing.T) {
 	cols := open("cols", stTensor{[]int{nExpert, hidden, 2 * inter}, guCols}, stTensor{[]int{nExpert, inter, hidden}, dnCols})
 
 	for _, quant := range []quantMode{quantNone, quantInt8, quantInt8I8, quantInt4} {
-		for _, sink := range []*giwWriter{nil, {sink: io.Discard}} {
+		for _, sink := range []*giwWriter{nil, {Writer: giwcodec.Writer{Sink: io.Discard}}} {
 			want, err := loadFusedExperts(rows, "gate_up_proj", "down_proj", nExpert, inter, hidden, quant, true, false, sink)
 			if err != nil {
 				t.Fatalf("quant %d, row layout: %v", quant, err)
@@ -200,7 +201,7 @@ func TestLoadFusedExperts_f32ExpertsOwnTheirData(t *testing.T) {
 			"gate_up_proj": {c.gu, make([]float32, nExpert*guStride)},
 			"down_proj":    {c.dn, make([]float32, nExpert*downStride)},
 		})
-		st, err := embed.OpenSafetensors(path)
+		st, err := safetensors.OpenSafetensors(path)
 		if err != nil {
 			t.Fatalf("OpenSafetensors: %v", err)
 		}

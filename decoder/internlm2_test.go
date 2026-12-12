@@ -31,13 +31,13 @@ func TestInternLM2_textParity(t *testing.T) {
 
 	raw, err := os.ReadFile(golden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no golden — run scripts/pin_internlm2_tiny.py")
+		t.Skipf("no golden — run go generate -run refforward ./decoder/")
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(ckpt, "model.safetensors")); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no checkpoint at %s — run scripts/pin_internlm2_tiny.py", ckpt)
+		t.Skipf("no checkpoint at %s — restore the committed fixture (built by its pin script; refforward's docs/anchors.md names it)", ckpt)
 	}
 	var g struct {
 		PromptIDs       []int     `json:"prompt_ids"`
@@ -61,11 +61,11 @@ func TestInternLM2_textParity(t *testing.T) {
 	}
 	defer m.Close()
 
-	if got := m.w.arch.Name; got != "internlm2" {
+	if got := m.w.Arch.Name; got != "internlm2" {
 		t.Fatalf("arch = %q, want internlm2", got)
 	}
 	// The split must produce the ordinary per-projection shapes the generic forward expects.
-	a := m.w.arch
+	a := m.w.Arch
 	if got := m.w.Layers[0].QProj.Rows(); got != a.NumHeads*a.HeadDim {
 		t.Errorf("q rows = %d, want %d", got, a.NumHeads*a.HeadDim)
 	}

@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -46,10 +47,8 @@ func TestCUDADeltaNetPrefill_matchesPerToken(t *testing.T) {
 	for _, c := range cfgs {
 		t.Run(filepath.Base(c.path), func(t *testing.T) {
 			requireCUDADevice(t)
-			// Stat the WEIGHTS, not the directory: qwen3_5_moe-tiny's config.json is committed while its
-			// model.safetensors is gitignored (built by scripts/pin_qwen3_5_forward.py --moe), so a
-			// dir-existence guard would flip this skip into a hard failure on a fresh clone — the same trap
-			// qwen35ResidentParityCUDA's own stat comment (qwen35_resident_parity_test.go) already avoids.
+			// Stat the WEIGHTS, not the directory, so a partial or absent external fixture
+			// (e.g. via GOINFER_CUDA_DNET_MODEL) skips cleanly instead of failing at load.
 			if _, err := os.Stat(filepath.Join(c.path, "model.safetensors")); err != nil {
 				t.Skipf("no fixture at %s", c.path)
 			}
@@ -100,7 +99,7 @@ func TestCUDADeltaNetPrefill_matchesPerToken(t *testing.T) {
 					}
 					last = l
 				}
-				return append([]float32(nil), last...), time.Since(t0)
+				return slices.Clone(last), time.Since(t0)
 			}
 			batched := func(prompt [][]float32) ([]float32, time.Duration) {
 				r.Reset()
@@ -109,7 +108,7 @@ func TestCUDADeltaNetPrefill_matchesPerToken(t *testing.T) {
 				if err != nil {
 					t.Fatalf("batched prefill: %v", err)
 				}
-				return append([]float32(nil), l...), time.Since(t0)
+				return slices.Clone(l), time.Since(t0)
 			}
 			greedy := func(from []float32, pos, n int) []int {
 				ids := make([]int, 0, n)
@@ -121,7 +120,7 @@ func TestCUDADeltaNetPrefill_matchesPerToken(t *testing.T) {
 					if err != nil {
 						t.Fatalf("greedy step %d: %v", i, err)
 					}
-					l = append([]float32(nil), nl...)
+					l = slices.Clone(nl)
 				}
 				return ids
 			}

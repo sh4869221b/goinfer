@@ -6,10 +6,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/townsendmerino/goinfer/internal/testgate"
 )
 
 func TestCompareLogits_judgment(t *testing.T) {
@@ -40,7 +43,7 @@ func TestCompareLogits_judgment(t *testing.T) {
 
 // The embedded fixtures are copies of testdata/ ones; the copy exists only so a released binary can carry them, and must not drift from the originals the parity gates use.
 func TestSelfTestFixtures_matchTestdataAndFitTheirWindow(t *testing.T) {
-	for _, fx := range selfTestFixtures {
+	for _, fx := range selfTestFixtures { // the q4k fixture has no testdata original: TestSelfTestQ4KFixture_matchesItsWriter pins it
 		ents, err := selfTestFS.ReadDir("selftestdata/" + fx.name)
 		if err != nil || len(ents) == 0 {
 			t.Fatalf("%s: no embedded files (%v)", fx.name, err)
@@ -194,7 +197,7 @@ func TestGPUProbe_runsBeforeTheBuild(t *testing.T) {
 	}
 	m := load("int4")
 	mu.Lock()
-	first := append([]bool(nil), seq...)
+	first := slices.Clone(seq)
 	mu.Unlock()
 	if len(first) != len(selfTestFixtures)+1 || first[len(first)-1] {
 		t.Fatalf("first load built %v (true: a fixture); want %d fixtures, then the model", first, len(selfTestFixtures))
@@ -209,7 +212,7 @@ func TestGPUProbe_runsBeforeTheBuild(t *testing.T) {
 	}
 	m2 := load("int4")
 	mu.Lock()
-	second := append([]bool(nil), seq[len(first):]...)
+	second := slices.Clone(seq[len(first):])
 	mu.Unlock()
 	if len(second) != 1 || second[0] || m2.resident == nil {
 		t.Errorf("second load built %v (want one model build, no fixture), resident attached %v", second, m2.resident != nil)
@@ -218,7 +221,7 @@ func TestGPUProbe_runsBeforeTheBuild(t *testing.T) {
 	SkipSelfTests()
 	m3 := load("int8")
 	mu.Lock()
-	third := append([]bool(nil), seq[len(first)+len(second):]...)
+	third := slices.Clone(seq[len(first)+len(second):])
 	mu.Unlock()
 	if len(third) != 1 || third[0] || m3.resident == nil {
 		t.Errorf("with self-tests skipped the load built %v (want one model build, no fixture), resident attached %v", third, m3.resident != nil)
@@ -416,5 +419,114 @@ func TestGPUProbe_aReQuantizingResidentIsNotJudgedAtTheLoadQuant(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// registerProbeFake registers a measured fake backend whose resident disagrees with the CPU on every fixture.
+func registerProbeFake(t *testing.T, name string) {
+	t.Helper()
+	t.Cleanup(resetSelfTestCaches)
+	testgate.SetForTest(t, &selfTestWarn, func(string) {})
+	resetSelfTestCaches()
+	probeMeasured[name] = true
+	t.Cleanup(func() { delete(probeMeasured, name) })
+	RegisterBackend(name, func() (Backend, error) {
+		cpu, err := NewBackend("cpu")
+		if err != nil {
+			return nil, err
+		}
+		be := &fakeNamedResidency{name: name}
+		be.Backend = cpu
+		return be, nil
+	})
+}
+
+// TestGPUProbe_keepsEveryQuantsResult: the probe runs once per backend and quant; a decline at one quant must stay
+// visible in SelfTestResults after another quant's probe on the same backend.
+func TestGPUProbe_keepsEveryQuantsResult(t *testing.T) {
+	const name = "fake-probe-quants"
+	registerProbeFake(t, name)
+	if r := probeBackendCached(name, "int4"); r.Status != SelfTestDeclined {
+		t.Fatalf("int4 probe: %+v, want declined", r)
+	}
+	probeBackendCached(name, "q4k") // a second quant on the same backend
+	declined := false
+	for _, r := range SelfTestResults() {
+		if r.Backend == name && r.Status == SelfTestDeclined {
+			declined = true
+		}
+	}
+	if !declined {
+		t.Errorf("the int4 decline is gone from SelfTestResults after a q4k probe: %+v", SelfTestResults())
+	}
+}
+
+// TestGPUProbe_probesAnUnquantizedLoad: a load without a weight quant (Quant() "native") is probed at the fixtures'
+// own precision, so a device that disagrees with the CPU is declined instead of every fixture skipping on the quant.
+func TestGPUProbe_probesAnUnquantizedLoad(t *testing.T) {
+	const name = "fake-probe-native"
+	registerProbeFake(t, name)
+	m, err := Load(tinyFixture(t), Options{Backend: name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if q := m.Quant(); q != "native" {
+		t.Fatalf("Quant() = %q; the test needs an unquantized load", q)
+	}
+	if m.resident != nil || !strings.Contains(m.ResidentDecline(), "startup self-test declined") {
+		t.Errorf("resident attached = %v, decline %q; want the probe to decline the disagreeing device", m.resident != nil, m.ResidentDecline())
+	}
+	for _, r := range SelfTestResults() {
+		if r.Backend == name {
+			if r.Status != SelfTestDeclined || r.Quant != "native" {
+				t.Errorf("recorded %+v; want declined at native", r)
+			}
+			t.Logf("probe at native: %s", r.Summary())
+		}
+	}
+}
+
+// A probe that compares nothing says so at load, once per backend and quant.
+func TestGPUProbe_warnsWhenNothingWasChecked(t *testing.T) {
+	const name = "fake-probe-unchecked"
+	var warns []string
+	testgate.SetForTest(t, &selfTestWarn, func(m string) { warns = append(warns, m) })
+	t.Cleanup(resetSelfTestCaches)
+	resetSelfTestCaches()
+	probeMeasured[name] = true
+	t.Cleanup(func() { delete(probeMeasured, name) })
+	for range 2 { // the second call is the cached result
+		if r := probeBackendCached(name, "int4"); r.Status != SelfTestSkipped {
+			t.Fatalf("probe of a backend that is not compiled in: %s", r.Summary())
+		}
+	}
+	if len(warns) != 1 || !strings.Contains(warns[0], "nothing was checked") {
+		t.Errorf("warnings %q; want exactly one saying nothing was checked", warns)
+	}
+}
+
+// The q4k fixture loads on the CPU at q4k from what the probe writes, and its window covers the probed positions.
+func TestSelfTestQ4KFixtures_loadAndFitTheirWindow(t *testing.T) {
+	for _, fx := range probeFixtures("q4k") {
+		dir := t.TempDir()
+		if err := writeSelfTestFixture(dir, fx.name, nil); err != nil {
+			t.Fatal(err)
+		}
+		m, err := Load(filepath.Join(dir, "model.gguf"), Options{Backend: "cpu", Quant: "q4k", noSelfTest: true, DirectLoad: true})
+		if err != nil {
+			t.Fatalf("%s: %v", fx.name, err)
+		}
+		defer m.Close()
+		if m.Quant() != "q4k" {
+			t.Errorf("%s: loaded at %s", fx.name, m.Quant())
+		}
+		c := m.NewCache(fx.positions)
+		for i := range fx.positions {
+			l, err := m.forward((i*37+3)%m.Shape().Vocab, c)
+			if err != nil || nonFinite(l) {
+				t.Fatalf("%s: position %d: %v, non-finite %v", fx.name, i, err, nonFinite(l))
+			}
+		}
 	}
 }

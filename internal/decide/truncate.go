@@ -2,12 +2,13 @@ package decide
 
 import (
 	"errors"
+	"slices"
 	"unicode/utf8"
 )
 
 // MaxStateTokens is jev_core's MAX_STATE_TOKENS: the reference decide() cuts a longer state to its first 60% and last
 // 40% of tokens, decodes that back to text and renders the prompt from it. A trained head reads prompts built that way,
-// so Route B does the same (scripts/pin_decisions_truncation.py pins it against transformers).
+// so Route B does the same (a golden pins it against transformers; decide's truncate_test.go).
 const MaxStateTokens = 1024
 
 // StateDecoder is what Route B needs from a tokenizer beyond Tokenizer: decoding plain-encoded ids back to text the way
@@ -32,7 +33,7 @@ func truncateState(tok Tokenizer, state string) (string, bool, error) {
 		return "", false, errors.New("decide: this state is over the decision head's 1024 tokens and the tokenizer cannot decode it back to cut it")
 	}
 	head := MaxStateTokens * 6 / 10
-	kept := append(append([]int(nil), ids[:head]...), ids[len(ids)-(MaxStateTokens-head):]...)
+	kept := slices.Concat(ids[:head], ids[len(ids)-(MaxStateTokens-head):])
 	s, err := dec.DecodePlain(kept)
 	return s, true, err
 }

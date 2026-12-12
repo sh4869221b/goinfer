@@ -1,13 +1,16 @@
 package whisper
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -40,12 +43,7 @@ func LoadGenConfig(dir string) (GenConfig, error) {
 
 // langIDs is the language tokens' ids, ascending.
 func (g GenConfig) langIDs() []int {
-	ids := make([]int, 0, len(g.LangToID))
-	for _, id := range g.LangToID {
-		ids = append(ids, id)
-	}
-	sort.Ints(ids)
-	return ids
+	return slices.Sorted(maps.Values(g.LangToID))
 }
 
 // LanguageToken is the token text of a language code: "en" is "<|en|>".
@@ -156,7 +154,7 @@ func (d *Decoder) Generate(enc []float32, g GenConfig, language, task string) (*
 	if err != nil {
 		return nil, err
 	}
-	a, err := d.generate(enc, g, prompt, false, 0, nil, -1)
+	a, err := d.generate(context.Background(), enc, g, prompt, false, 0, nil, -1)
 	if err != nil {
 		return nil, err
 	}
@@ -173,15 +171,21 @@ type attempt struct {
 }
 
 // avgLogprob is _retrieve_avg_logprobs: the sum over the generated tokens (the stop token counted) over their number.
-func (a attempt) avgLogprob() float64 { return a.sumLogprob / float64(len(a.ids)) }
+func (a attempt) avgLogprob() float64 {
+	if len(a.ids) == 0 {
+		return math.Inf(-1)
+	}
+	return a.sumLogprob / float64(len(a.ids))
+}
 
 // topK is the generation config's default top-k, which a sampling generate applies after the temperature.
 const topK = 50
 
 // generate runs the loop from prompt, greedy at temperature 0 and sampled above it. The processors run in transformers' order, each on the previous one's output: begin_suppress_tokens (the first
 // generated position only), suppress_tokens, and with timestamps the WhisperTimeStampLogitsProcessor; a sampled token then comes from those scores divided by the temperature, cut to the top-k, softmaxed
-// and drawn with rng. sotAt is the index of <|startoftranscript|> in prompt, where the no-speech probability is read (-1: not asked for).
-func (d *Decoder) generate(enc []float32, g GenConfig, prompt []int, timestamps bool, temperature float64, rng *rand.Rand, sotAt int) (attempt, error) {
+// and drawn with rng. sotAt is the index of <|startoftranscript|> in prompt, where the no-speech probability is read (-1: not asked for). It returns ctx's error
+// at the first generated token after ctx is done.
+func (d *Decoder) generate(ctx context.Context, enc []float32, g GenConfig, prompt []int, timestamps bool, temperature float64, rng *rand.Rand, sotAt int) (attempt, error) {
 	var out attempt
 	st, err := d.NewState(enc)
 	if err != nil {
@@ -207,6 +211,9 @@ func (d *Decoder) generate(enc []float32, g GenConfig, prompt []int, timestamps 
 	}
 	maxLen := d.maxLength(g, len(prompt))
 	for len(prompt)+len(out.ids) < maxLen {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		l := logits[0]
 		d.processLogits(l, out.ids, g, timestamps)
 		if d.condDefect == polNoSpeechProcessed && sotAt >= 0 && len(out.ids) == 0 {
@@ -242,25 +249,19 @@ func (d *Decoder) generate(enc []float32, g GenConfig, prompt []int, timestamps 
 	return out, nil
 }
 
-// sampleRescale is transformers' TopKLogitsWarper on the processed scores l (the TemperatureLogitsWarper before it only divides every score, so the ranking is the same): the entries outside the top-k
-// become -inf, the rest keep their processed value. _retrieve_avg_logprobs multiplies the generation's scores back by the temperature before its log-softmax, so the log-probabilities it reads are those of
+// sampleRescale is transformers' TopKLogitsWarper on the processed scores l (the TemperatureLogitsWarper before it only divides every score, so the ranking is the same): the entries below the k-th
+// largest become -inf, the rest keep their processed value, so every entry tied with the k-th is kept, as HF's `scores < topk[..., -1]` keeps it. _retrieve_avg_logprobs multiplies the generation's scores back by the temperature before its log-softmax, so the log-probabilities it reads are those of
 // the processed scores restricted to the top-k set, which is what l holds afterwards; the draw is from softmax(l / temperature).
 func sampleRescale(l []float32, temperature float64) {
 	if len(l) <= topK {
 		return
 	}
-	idx := make([]int, len(l))
-	for i := range idx {
-		idx[i] = i
-	}
-	sort.SliceStable(idx, func(a, b int) bool { return l[idx[a]] > l[idx[b]] })
-	kept := make(map[int]bool, topK)
-	for _, i := range idx[:topK] {
-		kept[i] = true
-	}
+	sorted := slices.Clone(l)
+	slices.SortFunc(sorted, func(a, b float32) int { return cmp.Compare(b, a) })
+	kth := sorted[topK-1]
 	neg := float32(math.Inf(-1))
-	for i := range l {
-		if !kept[i] {
+	for i, v := range l {
+		if v < kth {
 			l[i] = neg
 		}
 	}
@@ -284,11 +285,18 @@ func sampleFrom(l []float32, temperature float64, rng *rand.Rand) int {
 	}
 	u := rng.Float64() * z
 	var c float64
+	last := -1
 	for i, pi := range p {
+		if pi > 0 {
+			last = i
+		}
 		c += pi
 		if u < c {
 			return i
 		}
+	}
+	if last >= 0 {
+		return last
 	}
 	return len(l) - 1
 }
@@ -392,7 +400,7 @@ func (d *Decoder) timestampRules(l []float32, seq []int, g GenConfig) {
 		}
 	}
 	if len(seq) == 0 && d.tsDefect != tsNoInitialRule {
-		for i := 0; i < tsBegin; i++ {
+		for i := range tsBegin {
 			l[i] = neg
 		}
 		if g.MaxInitialTS != nil {
@@ -427,7 +435,7 @@ func (d *Decoder) timestampRules(l []float32, seq []int, g GenConfig) {
 		}
 	}
 	if math.Log(tsSum) > maxText {
-		for i := 0; i < tsBegin; i++ {
+		for i := range tsBegin {
 			l[i] = neg
 		}
 	}

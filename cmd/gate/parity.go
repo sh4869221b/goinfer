@@ -9,7 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -145,6 +145,7 @@ var parityRealckptGates = []gateCheck{
 	{"olmo-hybrid-oracle", "TestOlmoHybridReal_gate"},
 	{"internlm2-real", "TestInternLM2_1_8bReal_gate"},
 	{"qwen2moe-oracle", "TestQwen2MoeReal_oracle"},
+	{"bailing-hybrid-real", "TestBailingHybridReal_gate"},
 }
 
 // Not listed here or in realckptNotRequired: cuda/qwen25vl_resident_real_test.go's
@@ -158,6 +159,7 @@ var emitGates = []gateCheck{
 	{"phi3", "TestPhi3MiniReal_gate"},
 	{"deepseek_v2", "TestDeepseekV2LiteReal_gate"},
 	{"deepseek_v3", "TestDeepseekMoonlightReal_gate"},
+	{"bailing_hybrid", "TestBailingHybridReal_gate"},
 	{"qwen3_5_moe", "TestQwen35Real_gate2FullModel"},
 	{"cohere", "TestCohereAyaReal_gate"},
 	{"cohere2", "TestCohere2R7bReal_gate"},
@@ -174,7 +176,7 @@ var emitGates = []gateCheck{
 	{"laguna", "TestLagunaReal_oracle"},
 	{"qwen3_5", "TestQwen38Real_oracle"},
 	{"qwen2_5_vl", "TestQwen25VLReal_gate"},
-	{"qwen3_vl", "TestQwen3VLReal_gate"}, // Qwen3-VL-2B text forward against HF f32; the image prompt is TestQwen3VLImageReal (needs scripts/pin_qwen3vl_image_real.py output, so not a required gate)
+	{"qwen3_vl", "TestQwen3VLReal_gate"}, // Qwen3-VL-2B text forward against HF f32; the image prompt is TestQwen3VLImageReal (needs a pinned HF image reference whose generator was removed, so not a required gate)
 }
 
 // assetNeverBuilt names required gates whose asset has NEVER been built anywhere, so no invocation can
@@ -270,10 +272,10 @@ func assetPreflight(w io.Writer) map[string]string {
 	tmp.Close()
 	defer os.Remove(path)
 
-	cmd := exec.Command("python3", "scripts/asset_registry.py", "preflight", "--export-to", path)
+	cmd := exec.Command("go", "run", "./cmd/repotool", "asset-registry", "preflight", "--export-to", path)
 	cmd.Stdout, cmd.Stderr = w, w
 	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(w, "   !! ASSET PREFLIGHT DID NOT RUN (scripts/asset_registry.py failed above: %v).\n", err)
+		fmt.Fprintf(w, "   !! ASSET PREFLIGHT DID NOT RUN (cmd/repotool asset-registry failed above: %v).\n", err)
 		fmt.Fprintf(w, "   !! No asset variable has been resolved. Every asset-gated gate below will skip and be\n")
 		fmt.Fprintf(w, "   !! counted as a blocker. THAT COUNT IS ABOUT THIS FAILURE, NOT ABOUT THE TREE.\n")
 		return env
@@ -283,7 +285,7 @@ func assetPreflight(w io.Writer) map[string]string {
 	return env
 }
 
-// parseExports reads `export NAME="value"` lines, the format asset_registry.py writes for the shell
+// parseExports reads `export NAME="value"` lines, the format `repotool asset-registry` writes for the shell
 // to source.
 func parseExports(path string) map[string]string {
 	out := map[string]string{}
@@ -345,7 +347,7 @@ func runParity(w io.Writer, logDir, recordDir string) int {
 		{"emit", fmt.Sprintf("%v", emitManifest)},
 	})
 	fmt.Fprintf(w, "\n%s== parity sweep provenance ==%s\n", bold, off)
-	prov.write(w)
+	prov.Write(w)
 
 	// THE COMPOSITION, NOT JUST THE VERDICT. This gate's axes are family × quant × loader, and a pass COUNT
 	// alone cannot distinguish "the axes are covered" from "an axis collapsed to one value".
@@ -374,7 +376,7 @@ func runParity(w io.Writer, logDir, recordDir string) int {
 	in := parityInputs{Commit: prov.Commit, Realckpt: realckpt, Emit: emitManifest, Ledger: map[string]string{}, Lists: liveParityLists()}
 	in.Checks = parityGates
 	if realckpt {
-		in.Checks = append(append([]gateCheck{}, parityGates...), parityRealckptGates...)
+		in.Checks = slices.Concat(parityGates, parityRealckptGates)
 	}
 	if gateFilter != nil {
 		in.ScopeRaw, in.ScopedFrom = gateRaw, len(in.Checks)
@@ -419,7 +421,7 @@ func runParity(w io.Writer, logDir, recordDir string) int {
 // failed or skipped gate.
 func mergeManifest(w io.Writer, res *results, logDir string) int {
 	fmt.Fprintf(w, "\n-- EMIT_MANIFEST: merging measured PARITY_ROW lines into the parity records (testdata/parity) --\n")
-	rows := res.parityRows
+	rows := res.ParityRows
 	if len(rows) == 0 {
 		fmt.Fprintf(w, "   no PARITY_ROW lines emitted (no numeric-oracle gate ran with its asset)\n")
 		emitterCoverage(w, res, nil)
@@ -461,7 +463,7 @@ func mergeManifest(w io.Writer, res *results, logDir string) int {
 func emitterCoverage(w io.Writer, res *results, fams map[string]bool) {
 	fmt.Fprintf(w, "-- emitter coverage (numeric-oracle gates) --\n")
 	for _, g := range emitGates {
-		act, seen := res.lookupTop(g.Test)
+		act, seen := res.LookupTop(g.Test)
 		// A gate that records several families names them joined by "+" ("gemma+gemma2"); the merged-row set holds
 		// each family on its own, so look the parts up one by one. Looking the joined string up never matched, and
 		// the v0.21.0 sweep warned "emitted NO row for gemma+gemma2" while both rows had been merged.
@@ -489,11 +491,10 @@ func emitterCoverage(w io.Writer, res *results, fams map[string]bool) {
 // jsonField pulls one top-level string field out of a compact PARITY_ROW payload without decoding
 // the whole thing — the rows are written by emitParityRow with json.Marshal'd values.
 func jsonField(line, key string) string {
-	i := strings.Index(line, `"`+key+`":"`)
-	if i < 0 {
+	_, rest, ok := strings.Cut(line, `"`+key+`":"`)
+	if !ok {
 		return ""
 	}
-	rest := line[i+len(key)+4:]
 	before, _, ok := strings.Cut(rest, `"`)
 	if !ok {
 		return ""
@@ -530,7 +531,9 @@ var neverConfirmed = map[string]string{
 // neverConfirmed would assert a decision to leave them non-blocking forever, the opposite of why they were
 // made required. So they are first-run: their failures are ITEMS until a sweep produces a value a person
 // promotes. The date is required so an entry that quietly becomes permanent is visible as one.
-var awaitingFirstConfirmation = map[string]string{}
+var awaitingFirstConfirmation = map[string]string{
+	"TestBailingHybridReal_gate": "2026-12-05: registered; passes on its own, not yet in a sweep",
+}
 
 // realckptNotRequired names a gate-shaped test in a `//go:build realckpt` file that the sweep RUNS but does
 // not require, with the reason. Every such test must be here or in parityRealckptGates;
@@ -545,9 +548,9 @@ var awaitingFirstConfirmation = map[string]string{}
 // hole wearing a reason.
 var realckptNotRequired = map[string]string{
 	"TestVoxtralReal_gate": "voxtral is required through the tiny gates (decoder TestVoxtral_tinyTextParity and TestVoxtral_tinyCompositionParity); this adds the real Voxtral Mini 3B, whose reference " +
-		"needs scripts/pin_voxtral_real.py's output directory (GOINFER_VOXTRAL_REF), not a plain registered asset",
+		"needs a pinned HF reference directory (GOINFER_VOXTRAL_REF; its generator was removed and is in git history), not a plain registered asset",
 	"TestQwen3ASRReal_gate": "qwen3_asr is required through the tiny gates (decoder TestQwen3ASR_tinyTextParity and TestQwen3ASR_tinyCompositionParity); this adds the real Qwen3-ASR-0.6B, whose reference " +
-		"needs scripts/pin_qwen3asr_real.py's output directory (GOINFER_QWEN3ASR_REF), not a plain registered asset",
+		"needs a pinned HF reference directory (GOINFER_QWEN3ASR_REF; its generator was removed and is in git history), not a plain registered asset",
 	"TestGemma3Real_gate": "unregistered asset (GEMMA3_4B, not even GOINFER_-prefixed); gemma3 is " +
 		"required through TestGGUF_gemma3_parity + TestForward_logitParity",
 	"TestGemma4_26B_gate": "unregistered asset (GOINFER_GEMMA4_26B); gemma4 is required through " +
@@ -613,16 +616,13 @@ func buildTaggedTests(root string, dirs []string, tagWord *regexp.Regexp, want f
 	seen := map[string]bool{}
 	for _, d := range dirs {
 		files, _ := filepath.Glob(filepath.Join(root, d, "*_test.go"))
-		sort.Strings(files)
+		slices.Sort(files)
 		for _, f := range files {
 			b, err := os.ReadFile(f)
 			if err != nil {
 				continue
 			}
-			src := string(b)
-			if i := strings.Index(src, "\npackage "); i >= 0 {
-				src = src[:i]
-			}
+			src, _, _ := strings.Cut(string(b), "\npackage ")
 			m := realckptBuildRe.FindStringSubmatch(src)
 			if m == nil || !tagWord.MatchString(m[1]) {
 				continue

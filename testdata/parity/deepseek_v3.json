@@ -6,23 +6,25 @@
     "moe"
   ],
   "own": [
-    "decoder/forward_deepseek.go",
-    "decoder/arch_deepseek.go",
-    "decoder/mla_int8.go"
+    "internal/runtime/cpuengine/forward_deepseek.go",
+    "internal/runtime/families/arch_deepseek.go",
+    "decoder/mla_int8.go",
+    "internal/runtime/cpuengine/mla_int8.go",
+    "decoder/config/config_deepseek.go"
   ],
   "programs": [
     "testdata/deepseek-tiny"
   ],
-  "deps_hash": "sha256:751fb963d20e5a1d4fbda9ef07a79ba5bf5d7de4eb8b88b8dce56528f097519a",
+  "deps_hash": "sha256:6f5a99aa804658e2f6568de3b91a75ca5a043caef417348e7c087cb150cb1084",
   "status": "validated",
-  "validated_at": "d5c5a1d53",
-  "date": "2026-10-23",
-  "reference": "HF bf16 (Moonlight-16B-A3B; int8 resident)",
+  "validated_at": "e3abf6f5a",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (Moonlight-16B-A3B; int8 resident)",
   "machine": "linux-amd64",
   "method": "real-model-oracle",
   "metrics": {
     "argmax_pct": 100.0,
-    "cosine_min": 0.99951,
-    "cosine_mean": 0.99951
+    "cosine_min": 0.99969,
+    "cosine_mean": 0.99969
   }
 }

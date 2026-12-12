@@ -1,5 +1,7 @@
 package resident
 
+import "io"
+
 // KVSnapshot is one prefix's KV held in host memory by a resident. Release frees it; it is idempotent.
 type KVSnapshot interface {
 	// Rows is how many leading positions it holds, a whole number of blocks.
@@ -34,4 +36,53 @@ type KVHostBudget interface {
 	Kept()    // a slot's rows were kept
 	Dropped() // a kept copy was dropped for room
 	Refused() // a slot's rows did not fit
+}
+
+// KVSnapshotSpiller is an optional capability of a resident or snapshotter to serialize a KVSnapshot
+// to a byte stream and reconstruct one from it for local disk spillover.
+type KVSnapshotSpiller interface {
+	MarshalKVSnapshot(snap KVSnapshot, w io.Writer) error
+	UnmarshalKVSnapshot(r io.Reader) (KVSnapshot, error)
+}
+
+// KVPrefetcher is an optional capability of a resident to asynchronously stage KV blocks into a slot
+// before a later layer consumes them (used by block-sparse attention lookahead).
+type KVPrefetcher interface {
+	PrefetchKVBlocks(slot int, layer int, blockIDs []int32) error
+}
+
+// KVSnapshotStats summarizes a model's host prefix snapshots and demoted copies, for /admin/status and request logs.
+type KVSnapshotStats struct {
+	Budget         int64            `json:"budget_bytes"`
+	Used           int64            `json:"used_bytes"`
+	Held           int              `json:"held"`
+	Taken          int              `json:"taken"`
+	Restored       int              `json:"restored"`
+	RestoredRows   int64            `json:"restored_rows"`
+	Demoted        int              `json:"demoted"`
+	DemoteDropped  int              `json:"demote_dropped"`
+	Promoted       int              `json:"promoted"`
+	PromotedBlocks int64            `json:"promoted_blocks"`
+	Evicted        int              `json:"evicted"`
+	EvictedUnused  int              `json:"evicted_unused"`
+	Unqualified    int              `json:"unqualified"`
+	TakeNanos      int64            `json:"take_ns"`
+	RestoreNanos   int64            `json:"restore_ns"`
+	Declined       map[string]int   `json:"declined"`
+	LastDecline    string           `json:"last_decline,omitempty"`
+	DiskBudget     int64            `json:"disk_budget_bytes,omitempty"`
+	DiskUsed       int64            `json:"disk_used_bytes,omitempty"`
+	DiskHeld       int              `json:"disk_held,omitempty"`
+	Spilled        int              `json:"spilled,omitempty"`
+	DiskPromoted   int              `json:"disk_promoted,omitempty"`
+	DiskEvicted    int              `json:"disk_evicted,omitempty"`
+	Snapshots      []KVSnapshotInfo `json:"snapshots,omitempty"`
+}
+
+// KVSnapshotInfo describes one held host prefix snapshot.
+type KVSnapshotInfo struct {
+	Rows     int   `json:"rows"`
+	Bytes    int64 `json:"bytes"`
+	Restores int   `json:"restores"`
+	AgeSecs  int64 `json:"age_s"`
 }

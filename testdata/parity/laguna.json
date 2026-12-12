@@ -6,26 +6,25 @@
     "moe"
   ],
   "own": [
-    "decoder/laguna_config_test.go",
+    "internal/runtime/families/laguna_config_test.go",
     "decoder/config/validators_test.go",
     "decoder/laguna_test.go",
     "decoder/laguna_slice_test.go",
     "decoder/laguna_gguf_test.go",
-    "scripts/pin_laguna_tiny.py",
-    "scripts/pin_slice_oracle.py",
-    "decoder/arch_laguna.go",
-    "decoder/gguf_build_laguna.go"
+    "internal/runtime/families/arch_laguna.go",
+    "internal/runtime/wbuild/gguf_build_laguna.go",
+    "decoder/config/config_laguna.go"
   ],
-  "deps_hash": "sha256:1124af43d6190af69608cfcb92ff1c1e8381e8141a471a8e75d2a5a6d8cd83f9",
+  "deps_hash": "sha256:76cba12ea362960fb4eee5c8365555c7169336e24225a0cb235a290e5119904c",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF bf16 (poolside Laguna-XS.2, 33B-A3B; full model via accelerate disk offload; int8 weights, f32 activations)",
+  "validated_at": "f635f0566",
+  "date": "2026-12-05",
+  "reference": "refforward float64 (poolside Laguna-XS.2, 33B-A3B; int8 weights, f32 activations)",
   "machine": "linux-amd64",
   "method": "real-model-oracle",
   "metrics": {
     "argmax_pct": 100.0,
-    "cosine_min": 0.99884,
-    "cosine_mean": 0.99884
+    "cosine_min": 0.9939,
+    "cosine_mean": 0.9939
   }
 }

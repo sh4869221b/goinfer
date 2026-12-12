@@ -12,6 +12,7 @@ type Sublayer uint8
 const (
 	SublayerAttention   Sublayer = iota + 1 // input norm through the output projection, any post-attention norm, the residual add
 	SublayerDeltaNet                        // the Gated DeltaNet mixer sublayer
+	SublayerShortConv                       // LFM2/LFM3's gated short-convolution mixer sublayer
 	SublayerMamba                           // the Mamba-2 mixer sublayer
 	SublayerMLA                             // the Multi-head Latent Attention sublayer
 	SublayerGemma4MoE                       // Gemma 4's parallel dense and MoE block
@@ -20,11 +21,12 @@ const (
 	SublayerDenseFFN                        // a gated dense FFN sublayer, or a parallel block's FFN half
 	SublayerPLE                             // Gemma 4's per-layer-embedding branch
 	SublayerLayerScale                      // Gemma 4's per-layer output scalar
+	SublayerInkling2                        // Inkling 2's layer visit (attention, short convs, SITU MoE)
 )
 
-var sublayerNames = [...]string{SublayerAttention: "attention", SublayerDeltaNet: "DeltaNet", SublayerMamba: "Mamba-2", SublayerMLA: "MLA",
+var sublayerNames = [...]string{SublayerAttention: "attention", SublayerDeltaNet: "DeltaNet", SublayerShortConv: "short-conv", SublayerMamba: "Mamba-2", SublayerMLA: "MLA",
 	SublayerGemma4MoE: "Gemma 4 MoE block", SublayerMoE: "MoE FFN", SublayerNonGatedFFN: "non-gated FFN", SublayerDenseFFN: "dense FFN",
-	SublayerPLE: "PLE", SublayerLayerScale: "layer scale"}
+	SublayerPLE: "PLE", SublayerLayerScale: "layer scale", SublayerInkling2: "Inkling 2 visit"}
 
 func (s Sublayer) String() string {
 	if int(s) < len(sublayerNames) && sublayerNames[s] != "" {
@@ -49,9 +51,9 @@ func SublayersOf(ops []Op, backend string) ([]SublayerSpan, error) {
 	var spans []SublayerSpan
 	for i := 0; i < len(ops); {
 		switch ops[i].Kind {
-		case OpGemma4MoE, OpPLE, OpLayerScale:
+		case OpGemma4MoE, OpPLE, OpLayerScale, OpInkling2:
 			spans = append(spans, SublayerSpan{Kind: map[OpKind]Sublayer{OpGemma4MoE: SublayerGemma4MoE, OpPLE: SublayerPLE,
-				OpLayerScale: SublayerLayerScale}[ops[i].Kind], From: i, To: i + 1})
+				OpLayerScale: SublayerLayerScale, OpInkling2: SublayerInkling2}[ops[i].Kind], From: i, To: i + 1})
 			i++
 			continue
 		}
@@ -70,13 +72,15 @@ func SublayersOf(ops []Op, backend string) ([]SublayerSpan, error) {
 				mixer = SublayerAttention
 			case OpDeltaNet:
 				mixer = SublayerDeltaNet
+			case OpShortConv:
+				mixer = SublayerShortConv
 			case OpMamba2:
 				mixer = SublayerMamba
 			case OpMLA:
 				mixer = SublayerMLA
 			case OpFFN:
 				ffn = j
-			case OpNorm, OpProjQKV, OpQKNorm, OpRope, OpAttnTemp, OpProjO,
+			case OpNorm, OpProjQKV, OpQKNorm, OpRope, OpAttnTemp, OpOutGate, OpProjO,
 				OpResidual:
 			default:
 				return nil, fmt.Errorf("operation %d (%v) has no step on %s", j, k, backend)
@@ -150,7 +154,7 @@ func CheckSublayerClaims(ops []Op, spans []SublayerSpan) error {
 		switch last := &ops[s.To-1]; {
 		case s.Parallel && s.Kind != SublayerAttention && s.Kind != SublayerDenseFFN:
 			return fmt.Errorf("the %v step over operations %d to %d is marked as a parallel block's half", s.Kind, s.From, s.To-1)
-		case s.Kind == SublayerGemma4MoE || s.Kind == SublayerPLE || s.Kind == SublayerLayerScale:
+		case s.Kind == SublayerGemma4MoE || s.Kind == SublayerPLE || s.Kind == SublayerLayerScale || s.Kind == SublayerInkling2:
 		case s.Parallel && s.Kind == SublayerAttention:
 			if k+1 == len(spans) || !spans[k+1].Parallel || spans[k+1].Kind != SublayerDenseFFN {
 				return fmt.Errorf("the parallel block's attention step over operations %d to %d is not followed by its dense FFN step", s.From, s.To-1)
@@ -193,12 +197,22 @@ func sublayerClaims(s SublayerSpan, o *Op) (core, claimed bool) {
 		switch o.Kind {
 		case OpAttention, OpGatedAttn, OpGemma4Attn:
 			return true, true
-		case OpProjQKV, OpQKNorm, OpRope, OpAttnTemp, OpProjO:
+		case OpProjQKV, OpQKNorm, OpRope, OpAttnTemp, OpOutGate, OpProjO:
 			return false, true
 		}
 		return false, slot(SlotPreAttn, SlotPostAttn) || residual
-	case SublayerDeltaNet, SublayerMamba, SublayerMLA:
-		core := map[Sublayer]OpKind{SublayerDeltaNet: OpDeltaNet, SublayerMamba: OpMamba2, SublayerMLA: OpMLA}[s.Kind]
+	case SublayerDeltaNet:
+		if o.Kind == OpDeltaNet {
+			return true, true
+		}
+		return false, slot(SlotPreAttn, SlotPostAttn) || residual
+	case SublayerShortConv:
+		if o.Kind == OpShortConv {
+			return true, true
+		}
+		return false, slot(SlotPreAttn, SlotPostAttn) || residual
+	case SublayerMamba, SublayerMLA:
+		core := map[Sublayer]OpKind{SublayerMamba: OpMamba2, SublayerMLA: OpMLA}[s.Kind]
 		if o.Kind == core {
 			return true, true
 		}
@@ -214,6 +228,8 @@ func sublayerClaims(s SublayerSpan, o *Op) (core, claimed bool) {
 		return o.Kind == OpPLE, o.Kind == OpPLE
 	case SublayerLayerScale:
 		return o.Kind == OpLayerScale, o.Kind == OpLayerScale
+	case SublayerInkling2:
+		return o.Kind == OpInkling2, o.Kind == OpInkling2
 	}
 	return false, false
 }

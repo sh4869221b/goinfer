@@ -11,11 +11,12 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/wpack"
 
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/runtime/blockdraft"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 )
 
@@ -71,6 +72,10 @@ func planWeight(w *linalg.WeightMat) (hostW, error) {
 		return hostW{kind: "q4k", N: N, K: K, src: w, nWpk: len(raw) / 4}, nil
 	case "f32", "bf16": // quantized to int8 row by row; a bf16 weight's rows are widened first, so its bytes are the f32 weight's
 		return hostW{kind: "int8", N: N, K: K, src: w, nWpk: N * (K / 4), nWs: N}, nil
+	case "q5k", "q6k":
+		// The file's blocks, held natively (a cuda .giw carries them): only a projection or the head takes them, through
+		// buildState.planProj, which checks for the per-32 activations their GEMVs read. Any other caller declines here, by name.
+		return hostW{}, fmt.Errorf("cuda: a native %s weight is planned only as a projection or the head (planProj), not here", w.Kind())
 	default:
 		return hostW{}, fmt.Errorf("cuda: unsupported projection kind %q", w.Kind())
 	}
@@ -78,7 +83,7 @@ func planWeight(w *linalg.WeightMat) (hostW, error) {
 
 // planRows is planWeight for an f32 matrix that is not held: read widens a block of its rows (decoder.DrafterRows). It is
 // quantized to int8 row by row at upload as a held f32 or bf16 weight is, so the device bytes are packWeight's for the same values.
-func planRows(m decoder.DrafterRows) (hostW, error) {
+func planRows(m blockdraft.DrafterRows) (hostW, error) {
 	N, K := m.Rows, m.Cols
 	if K <= 0 || K%4 != 0 {
 		return hostW{}, fmt.Errorf("cuda: K=%d not a positive multiple of 4", K)
@@ -92,6 +97,21 @@ func planRows(m decoder.DrafterRows) (hostW, error) {
 // planKQuant is planWeight for a weight the q4k lane uploads as the file's Q5_K or Q6_K blocks (decoder.Model.KQuantNative):
 // row(r) is destination row r's blocks. Q5_K keeps the file's 176-byte blocks; Q6_K is laid out in planes over the whole weight
 // (q6kPlanes). Both hold exactly the file's bytes.
+// planKQuantHeld plans a weight the load holds as Q5_K or Q6_K (WeightMat.Q5K / Q6K) from its own blocks, row r at r·(K/256)
+// blocks, as planKQuant takes the file's blocks from KQuantReader for a heap load's int8 copy.
+func planKQuantHeld(w *linalg.WeightMat) (hostW, error) {
+	kind := w.Kind().String()
+	raw, ok := w.Q5K()
+	if kind == "q6k" {
+		raw, ok = w.Q6K()
+	}
+	if !ok || w.Rows() <= 0 {
+		return hostW{}, fmt.Errorf("cuda: native %s weight %dx%d holds no blocks", kind, w.Rows(), w.Cols())
+	}
+	rb := len(raw) / w.Rows()
+	return planKQuant(w, kind, func(r int) []byte { return raw[r*rb : (r+1)*rb] })
+}
+
 func planKQuant(w *linalg.WeightMat, kind string, row func(r int) []byte) (hostW, error) {
 	N, K := w.Rows(), w.Cols()
 	bb := map[string]int{"q5k": 176, "q6k": 210}[kind]
@@ -190,7 +210,7 @@ func (r *cudaResident) streamBlocks(N, block int, pack func(st *packStage, r0, r
 	}
 	ready := make(chan done, len(r.pk.stages))
 	go func() {
-		for b := 0; b < nb; b++ {
+		for b := range nb {
 			if r.loadAborted() { // the tripwire fired: pack nothing more, but tell the consumer every remaining block is skipped
 				ready <- done{}
 				continue
@@ -216,6 +236,28 @@ func (r *cudaResident) streamBlocks(N, block int, pack func(st *packStage, r0, r
 		}
 		r.pk.free <- d.st
 	}
+}
+
+func scaleU16(src []uint16, scale float32) []uint16 {
+	if scale == 0 || scale == 1 {
+		return src
+	}
+	out := make([]uint16, len(src))
+	for i, v := range src {
+		out[i] = wpack.F32ToF16(linalg.F16ToF32(v) * scale)
+	}
+	return out
+}
+
+func scaleF32(src []float32, scale float32) []float32 {
+	if scale == 0 || scale == 1 {
+		return src
+	}
+	out := make([]float32, len(src))
+	for i, v := range src {
+		out[i] = v * scale
+	}
+	return out
 }
 
 // streamW is upW for a planned weight: it allocates the weight's device buffers (the same sizes upW allocates for a packed one), then packs row blocks into
@@ -251,8 +293,14 @@ func (r *cudaResident) streamW(h hostW) cudaWQ {
 			wide := st.floats(n)
 			linalg.F16ToF32Slice(wide, s16[r0*gpr:r0*gpr+n])
 			gs := st.halves(n)
-			for i, v := range wide {
-				gs[i] = wpack.F32ToF16(v)
+			if h.scale != 0 && h.scale != 1 {
+				for i, v := range wide {
+					gs[i] = wpack.F32ToF16(v * h.scale)
+				}
+			} else {
+				for i, v := range wide {
+					gs[i] = wpack.F32ToF16(v)
+				}
 			}
 			st.outH = gs
 		}, func(st *packStage, r0, rows int) {
@@ -268,6 +316,13 @@ func (r *cudaResident) streamW(h hostW) cudaWQ {
 				wpack.PackI8Into(words, q8[r0*K:(r0+rows)*K])
 				st.outW = words
 			}, func(st *packStage, r0, rows int) { putWords(st, r0, wpr) })
+			if h.scale != 0 && h.scale != 1 {
+				scaled := make([]float32, len(sc))
+				for i, v := range sc {
+					scaled[i] = v * h.scale
+				}
+				sc = scaled
+			}
 			w.ws = r.up32(sc)
 			return w
 		}
@@ -296,6 +351,11 @@ func (r *cudaResident) streamW(h hostW) cudaWQ {
 				}
 			}
 			q8, sc := linalg.QuantizeRowsInt8(src, rows, K)
+			if h.scale != 0 && h.scale != 1 {
+				for i, v := range sc {
+					sc[i] = v * h.scale
+				}
+			}
 			words := st.words(rows * wpr)
 			wpack.PackI8Into(words, q8)
 			st.outW, st.outS = words, sc
@@ -413,6 +473,9 @@ const packStackWorkers = 8
 // packWeight produces for it, at the offset packWeightStack puts it. An abort, a lost canonical payload or a malformed member is recorded as an upload
 // error and leaves the copy partly filled, which the failed build discards.
 func (r *cudaResident) packStackPinned(w *cudaWQ, h hostW) {
+	if r.giwExperts && r.fillFromGIW(w, h) {
+		return
+	}
 	var srcW, srcS *gpu.MappedHostBuffer
 	var err error
 	if r.unpinnedExperts {
@@ -426,6 +489,7 @@ func (r *cudaResident) packStackPinned(w *cudaWQ, h hostW) {
 			panic(fmt.Sprintf("cacheWQ: NewMappedHostBuffer(%d): %v", h.nWpk*4, err))
 		}
 		if srcS, err = r.dev.NewMappedHostBufferOn(mem.LinePinnedExperts, h.nWs16*2); err != nil {
+			_ = srcW.Close()
 			panic(fmt.Sprintf("cacheWQ: NewMappedHostBuffer(%d): %v", h.nWs16*2, err))
 		}
 	}
@@ -443,14 +507,12 @@ func (r *cudaResident) packStackPinned(w *cudaWQ, h hostW) {
 	for i, s := range h.srcs {
 		rowOff[i+1] = rowOff[i] + s.Rows()
 	}
-	wpr, gpr := h.K/8, h.K/32
+	wpr, gpr := h.K/8, (h.K+31)/32
 	var next atomic.Int64
 	var aborted, bad atomic.Bool
 	var wg sync.WaitGroup
 	for range min(packStackWorkers, runtime.GOMAXPROCS(0), n) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for {
 				i := int(next.Add(1)) - 1
 				if i >= n {
@@ -468,7 +530,7 @@ func (r *cudaResident) packStackPinned(w *cudaWQ, h hostW) {
 				}
 				wpack.PackInt4Into(dw, ds, q4, s16)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if r.unpinnedExperts {
@@ -480,6 +542,57 @@ func (r *cudaResident) packStackPinned(w *cudaWQ, h hostW) {
 	case bad.Load():
 		r.recordUpload(fmt.Errorf("cuda: an int4 expert lost its canonical bytes between planning and upload, or its payload is the wrong size"))
 	}
+}
+
+// fillFromGIW points w's slot fills at the .giw mapping's own bytes for a planned int4 stack, instead of a packed copy, and reports
+// whether it did. Every member's canonical nibbles and f16 scales must lie in the mapping (giwOffset); otherwise w is left alone and
+// the caller packs the stack as before. The scales upload as they are (they equal PackInt4Into's f16 -> f32 -> f16 trip for every
+// value but a NaN's payload); the nibbles are permuted in VRAM after each fill (permuteSlot).
+func (r *cudaResident) fillFromGIW(w *cudaWQ, h hostW) bool {
+	if r.nE <= 0 || len(h.srcs)%r.nE != 0 || h.K%8 != 0 {
+		return false
+	}
+	mapW := make([]*gpu.MappedHostBuffer, len(h.srcs))
+	mapS := make([]*gpu.MappedHostBuffer, len(h.srcs))
+	per := len(h.srcs) / r.nE
+	for i, m := range h.srcs {
+		q4, s16, _, ok := m.Int4F16()
+		nb, ns := m.Rows()*(h.K/8)*4, m.Rows()*((h.K+31)/32)
+		if !ok || len(q4) < nb || len(s16) != ns || nb == 0 {
+			return false
+		}
+		wb, sb := q4[:nb], u16bytes(s16)
+		if _, in := r.giwOffset(wb); !in {
+			return false
+		}
+		if _, in := r.giwOffset(sb); !in {
+			return false
+		}
+		mapW[i], mapS[i] = gpu.NewPageableHostSource(wb, nil), gpu.NewPageableHostSource(sb, nil)
+	}
+	for e := range r.nE {
+		var nw, ns int
+		for i := e * per; i < (e+1)*per; i++ {
+			nw += len(mapW[i].Bytes())
+			ns += len(mapS[i].Bytes())
+		}
+		if nw != w.perExpertW*4 || ns != w.perExpertS*2 {
+			return false
+		}
+	}
+	if r.fPermute == (Pipeline{}) {
+		mod, err := r.dev.CompileLibrary(w4permPTX)
+		if err == nil {
+			r.fPermute, err = r.dev.NewComputePipeline(mod, "w4_nibble_permute")
+		}
+		if err != nil {
+			r.recordUpload(fmt.Errorf("cuda: w4perm.ptx: %w", err))
+			return true
+		}
+	}
+	w.giw = &giwStack{w: mapW, s: mapS, per: per}
+	r.giwStacks++
+	return true
 }
 
 // pageableStackSources returns two shared file mappings of wBytes and sBytes under dir, writable for packStackPinned's fill, which then makes

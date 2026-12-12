@@ -20,7 +20,7 @@ import (
 //
 // Regenerate (seeded tiny MixtralForCausalLM checkpoint + golden, both reproducible):
 //
-//	~/.venv-vl/bin/python scripts/pin_mixtral_tiny.py
+//	GOWORK=off go generate -run refforward ./decoder/
 const (
 	mixtralModelDir        = "../testdata/mixtral-tiny"
 	mixtralForwardGolden   = "../testdata/mixtral_forward_golden.json"
@@ -33,7 +33,7 @@ func TestMixtral_forwardParity(t *testing.T) {
 	}
 	raw, err := os.ReadFile(mixtralForwardGolden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no Mixtral golden at %s — regenerate with scripts/pin_llama_forward.py", mixtralForwardGolden)
+		t.Skipf("no Mixtral golden at %s — regenerate with go generate -run refforward ./decoder/", mixtralForwardGolden)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -43,24 +43,24 @@ func TestMixtral_forwardParity(t *testing.T) {
 		t.Fatalf("parse golden: %v", err)
 	}
 	// Stat the weights file, not just the dir: the checkpoint is a local-only,
-	// gitignored fixture (regenerate with scripts/pin_mixtral_tiny.py), so it's absent
+	// gitignored fixture (regenerate with the mixtral_tiny pin script (refforward's docs/anchors.md)), so it's absent
 	// in CI — skip cleanly rather than letting Load fail on the missing safetensors.
 	if _, err := os.Stat(mixtralModelDir + "/model.safetensors"); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no Mixtral checkpoint at %s — regenerate with scripts/pin_mixtral_tiny.py", mixtralModelDir)
+		t.Skipf("no Mixtral checkpoint at %s — restore the committed fixture (built by its pin script; refforward's docs/anchors.md names it)", mixtralModelDir)
 	}
 
 	m, err := Load(mixtralModelDir, Options{})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if m.w.arch.Name != "mixtral" {
-		t.Fatalf("resolved arch %q, want mixtral", m.w.arch.Name)
+	if m.w.Arch.Name != "mixtral" {
+		t.Fatalf("resolved arch %q, want mixtral", m.w.Arch.Name)
 	}
-	if m.w.arch.MoE == nil {
+	if m.w.Arch.MoE == nil {
 		t.Fatalf("expected a MoE config")
 	}
-	if m.w.arch.MoE.NumExperts != 8 || m.w.arch.MoE.TopK != 2 {
-		t.Errorf("MoE = %dx top-%d, want 8x top-2", m.w.arch.MoE.NumExperts, m.w.arch.MoE.TopK)
+	if m.w.Arch.MoE.NumExperts != 8 || m.w.Arch.MoE.TopK != 2 {
+		t.Errorf("MoE = %dx top-%d, want 8x top-2", m.w.Arch.MoE.NumExperts, m.w.Arch.MoE.TopK)
 	}
 	if got := len(m.w.Layers[0].Experts); got != 8 {
 		t.Fatalf("layer 0 loaded %d experts, want 8", got)
@@ -109,7 +109,7 @@ func TestMixtral_forwardParity(t *testing.T) {
 
 	cos := fullCosine(t, logits, mixtralForwardFullPath)
 	t.Logf("mixtral: %dx top-%d | argmax=%d (want %d) | maxSampleΔ=%.5f | cosine=%v",
-		m.w.arch.MoE.NumExperts, m.w.arch.MoE.TopK, sampling.Argmax(logits), g.Argmax, maxSampleΔ, cos)
+		m.w.Arch.MoE.NumExperts, m.w.Arch.MoE.TopK, sampling.Argmax(logits), g.Argmax, maxSampleΔ, cos)
 	// Record the validated metrics (no-op unless GOINFER_MANIFEST_EMIT; skipped on any failure
 	// above). tiny-golden: goinfer's forward vs the HF f32 forward of the SEEDED mixtral-tiny — an
 	// exact numeric oracle for the loader + MoE routing arithmetic (the method used when the real

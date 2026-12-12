@@ -17,6 +17,10 @@ A map of the tree. Paths are relative to the repository root; every row was chec
 Seven modules are developed together; an eighth `go.mod`, `.github/actions/staticcheck/`, only pins the CI linter build
 (`go run ./cmd/lint` uses it) and is not part of the workspace.
 
+The `go.mod` in `docs/` and in the testdata directories that hold model files declares nothing to build: it keeps that
+directory out of the root module's zip, so `go get` does not download it (`internal/guard/modzip` holds the list). A new
+model fixture goes under one of those directories.
+
 | Path | Module path | Published |
 |---|---|---|
 | `.` | `github.com/townsendmerino/goinfer` | tagged `vX.Y.Z` |
@@ -40,18 +44,42 @@ Untagged, `backend/cuda/` does not build on its own (`backend/cuda/internal/gpud
 |---|---|
 | `decoder/` | the decoder-only transformer runtime: loaders, forward passes, KV cache, fit guards, the `.giw` sidecar |
 | `decoder/config/` | checkpoint `Config` JSON loading, family defaults and validation; a leaf importing no goinfer package |
+| `decoder/arch/` | resolved `Architecture` descriptor, `Weights`, `LayerWeights`, feature flags, KV geometry and `LoadProfile`; a leaf below `decoder` (rule `arch-leaf` in `internal/layout/imports.json`), aliased from `decoder/zz_arch_alias.go` |
+| `internal/runtime/archparts/` | per-family parameter/weight structs and internal shape helpers below `decoder/arch` (rule `archparts-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/families/` | per-family architecture adapters (`arch_*.go`, `gemma12.go`), `model_type` registry (`Resolve`), and safetensors tensor-name schemas below `decoder` (rule `families-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/giwcodec/` | `.giw` binary weight-bundle writer, reader, shape validator, island bf16/f32 helpers, arm64 row4 emitter, and target policy below `decoder` (rule `giwcodec-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/wbuild/` | safetensors and GGUF weight builders, weight quantization, row streaming, arm64 row4 repacking, and `.giw` streaming sinks below `decoder` (rule `wbuild-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/cpuengine/` | CPU transformer forward engine, KV cache internals, decode scratch, attention/MLP/recurrent-mixer kernels, matmul dispatch, and batched prefill/decode walkers below `decoder` (rule `cpuengine-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/memprice/` | pure per-backend weight, KV, recurrent-state, decode-scratch, and allocator byte pricing over `decoder/arch` and `internal/runtime/program` below `decoder` (rule `memprice-leaf` in `internal/layout/imports.json`) |
 | `decoder/fit/` | the types the fit guard and the placement planner hand their callers (`Plan`, `PlanRequest`, `Placement`, `FitAnswer`, `FitDeclineError`); a leaf over `internal/runtime/mem` |
 | `decoder/resident/` | the contract a resident backend implements: the four subsystem interfaces, `SubsystemProvider`, `Forward` (the base every resident implements), the drafter host and the small data their signatures carry; a leaf over `internal/cost` and `internal/runtime/adapter`, aliased from `decoder` as `decoder.Resident*` |
 | `decoder/quant/` | safetensors checkpoint quantization config parsing and weight reconstruction (`Reconstructor`, `RowStreamReconstructor` for FP8, GPTQ, AWQ, NVFP4, MLX); a leaf over `aikit/embed` (its `SafetensorsFile`; it imports no goinfer package, rule `quant-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/rope/` | rotary position embeddings: the NeoX, interleaved and m-RoPE rotations, the `rope_scaling` and `rope_parameters` parsers and the inverse-frequency tables they resolve to (`Apply`, `At`, `ApplyMRoPE`, `ComputeInvFreq`, `ParseScaling`, `ParseParameters`, `Scaling`); a leaf importing no goinfer package that `decoder` calls (rule `rope-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/ggufconfig/` | a GGUF's metadata read into a `Config`, one reader per `general.architecture` in a file per family, with the file's recommended sampling (`Read`, `ValidateDims`, the metadata ceilings); a leaf over `decoder/config` and `aikit/embed` that `decoder`'s GGUF loader calls (rule `ggufconfig-leaf` in `internal/layout/imports.json`) |
+| `internal/testassets/` | the heavy-test-asset resolver over `testdata/assets.json` (`Lookup`): the one predicate for whether an asset is present, imported by test wrappers (`decoder.AssetPathForTest`, decoder's `assetPath`); a leaf importing no goinfer package and not `testing` (rule `testassets-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/normact/` | the CPU forward's row norms (`RMS`, `RMSInto`, `Layer`, `LayerInto`) and elementwise activations (`SiLU`, `ReLU2`, `GELUErf`, `GELUTanh`); a leaf importing no goinfer package that `decoder` calls (rule `normact-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/kvsnap/` | GPU-to-host prefix KV snapshot LRU store, `resident.KVHostBudget` accounting, candidate/covering matching, and boundary/recurrent cut planning below `decoder` (rule `kvsnap-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/paging/` | MoE expert paging, pread expert buffer pool, and dense layer paging below `decoder` (rule `paging-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/blockdraft/` | DFlash and DSpark block drafters, weight streaming, and resident byte estimators below `decoder` (rule `blockdraft-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/residency/` | resident subsystem resolution, KV scope, resident decode batcher, slot reuse/sharing, host snapshot orchestration, and recurrent checkpoints below `decoder` (rule `residency-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/sidecar/` | `.giw` sidecar transcoding, GGUF metadata extraction, projected and LoRA sidecars, and readback helpers below `decoder` (rule `sidecar-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/specdecode/` | speculative decoding drafters, trace collection, adaptive depth, optimistic-forward overlap, and verification loops below `decoder` (rule `specdecode-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/vlprep/` | multimodal sequence preparation below `decoder`: placeholder span validation, raw-feature splicing, resident block/claim conversion, sliding-window / DeepStack / m-RoPE readiness guards, Gemma 4 row builders, CPU multimodal prefill walkers, and prefill KV upload (rule `vlprep-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/giwkv/` | the `.giw-kv` session snapshot format below `decoder`: CPU KV cache and token encode, header and CRC reading, and the geometry, allocation-ceiling and payload-length guards on decode (rule `giwkv-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/loraload/` | PEFT LoRA adapter loading below `decoder`: `adapter_config.json` rank and scale, safetensors `lora_A`/`lora_B` pairing, target and shape validation, the in-place f32 merge, and per-layer compute-time delta indexing (rule `loraload-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/moecache/` | host-side MoE expert slot LRU residency, provisional admission rollback, stage demand accounting, pool-fitted row-run slicing, and expert-major `(row, rank)` batch grouping shared across `backend/cuda` and `backend/metal` (rule `moecache-leaf` in `internal/layout/imports.json`) |
+| `internal/runtime/batchplan/` | multi-sequence (`MC3`) ragged sequence ordering, consecutive-slot row validation, post-RoPE query temperature scaling, and step-width piece slicing shared across `backend/cuda` and `backend/metal` (rule `batchplan-leaf` in `internal/layout/imports.json`) |
+| `internal/vision/imgproc/` | the pure image math under `internal/vision`: bilinear resize with normalization, torchvision's antialiased bicubic and bilinear resizes, aspect-ratio-preserving target sizes, and patch unfolding; standard library only (rule `vision-imgproc-leaf`; `internal/vision` may import it under `towers-standalone`) |
 | `engine/` | what the serving shell asks of a model: a generation from a prepared request |
 | `server/` | the HTTP API (OpenAI and Anthropic routes, web UI) as a library handler |
-| `chat/` | chat templates and tool-call rendering and parsing, no Jinja engine |
+| `internal/app/serveapp/` | HTTP serving shell behind `server/` and `cmd/serve`, backed by leaf subpackages `adminsock`, `anthropicapi`, `banner`, `batchapi`, `carriedids`, `embedders`, `jobs`, `media`, `netguard`, `responsesapi`, `sessions`, `stores`, `streamframe`, `systemone`, `towerfit`, `towers`, and `wirecore` (enforced by `serveapp-*-leaf` rules in `internal/layout/imports.json`) |
+| `chat/` | chat templates, thinking scaffolds, and tool-call rendering and parsing, no Jinja engine, backed by leaf subpackages under `internal/chat/` (`chatcore`, `harmony`, `gemma4tools`, `inkling2`, `toolwire`, and `reasoning`, enforced by `chatcore-leaf` and `chat-*-leaf` rules in `internal/layout/imports.json`) |
 | `constrain/` | constrained decoding: JSON Schema and grammar logit masks |
 | `tokenizer/` | the BPE tokenizers the models ship |
 | `multimodal/` | vision and audio towers and preprocessing |
 | `embeddinggemma2/` | the EmbeddingGemma 2 text encoder |
 | `pull/` | resumable checkpoint download from HuggingFace |
-| `internal/` | packages private to the root module, grouped under `internal/app/` (CLI/server apps and wiring), `internal/guard/` (lint/CI/memory/parity guards), `internal/diag/` (hardware census and reports), and `internal/runtime/` (execution, memory, KV, scheduler, model loading, sampling, and runtime kernels), plus top-level domain packages (`audio`, `batchio`, `clef`, `codec`, `confidence`, `config`, `cost`, `decide`, `fidelity`, `layout`, `vision`, `wrappedupload`), and `testgate`, the skip gates tests share (imported by `_test.go` files only); `internal/layout` holds repository-shape checks as tests |
+| `internal/` | packages private to the root module, grouped under `internal/app/` (CLI/server apps and wiring), `internal/chat/` (dialect leaves and shared codec/reasoning primitives below `chat`), `internal/guard/` (lint/CI/memory/parity guards), `internal/diag/` (hardware census and reports), and `internal/runtime/` (execution, memory, KV, scheduler, model loading, sampling, and runtime kernels), plus top-level domain packages (`audio`, `batchio`, `clef`, `codec`, `confidence`, `config`, `cost`, `decide`, `fidelity`, `layout`, `vision`, `wrappedupload`), and `testgate`, the skip gates tests share (imported by `_test.go` files only); `internal/layout` holds repository-shape checks as tests |
 
 ## Tier 3: subpackages of `decoder/`
 
@@ -67,7 +95,7 @@ packages it may import; `TestLayout_arrows` enforces it. Aliases are deleted whe
 
 **The subpackages so far.** `decoder/fit` (the Order below), `decoder/config` (DC1) and `decoder/quant`. `quant` has no Order
 of its own: it holds the FP8, GPTQ, AWQ, NVFP4 and MLX config parsing and reconstruction behind `Reconstructor` and
-`RowStreamReconstructor`, and `decoder` calls it directly, through `decoder/gptq.go`'s config parsing. The rules are
+`RowStreamReconstructor`, and the weight builders call it directly, through `internal/runtime/wbuild/gptq.go`'s config parsing. The rules are
 `fit-leaf` (may import `internal/runtime/mem`), `config-leaf` and `quant-leaf` (no goinfer package). `quant-leaf` forbids goinfer
 packages only, so `quant` importing `aikit/embed` for `SafetensorsFile` is inside it; the rule is right and the layout row
 now says so.
@@ -106,20 +134,27 @@ In the other direction 13 non-test `decoder` files call it (`model.go`, `prefill
 | Path | What it is |
 |---|---|
 | `backend/webgpu/` | the WebGPU backend (opt-in cgo build, tag `gpu`), plus `backend/webgpu/cmd/{chat,serve}` |
+| `backend/webgpu/internal/towers/` | standalone WebGPU vision tower accelerators below `backend/webgpu` (rule `webgpu-towers-leaf` in `internal/layout/imports.json`) |
+| `backend/webgpu/internal/wgsl/` | cgo-free pure WGSL compute shader source tables for `backend/webgpu` (rule `webgpu-wgsl-leaf` in `internal/layout/imports.json`) |
 | `backend/cuda/` | the CUDA backend (cgo-free, tag `cuda`), `.cu` kernels and `backend/cuda/cmd/{chat,serve}` |
+| `backend/cuda/internal/towers/` | standalone CUDA vision and audio tower accelerators below `backend/cuda` (rule `cuda-towers-leaf` in `internal/layout/imports.json`) |
 | `backend/metal/` | the Metal backend (tag `metal`), `backend/metal/cmd/{chat,serve}` |
+| `backend/metal/internal/towers/` | standalone Metal vision, audio and `embeddinggemma2` tower accelerators below `backend/metal` (rule `metal-towers-leaf` in `internal/layout/imports.json`) |
 
 ## Binaries
 
 | Path | What it is | Module |
 |---|---|---|
 | `cmd/serve/` | `goinfer-serve`, the server | root |
-| `cmd/gate/` | the gate runner (`go run ./cmd/gate`) | root |
+| `cmd/gate/` | the gate runner (`go run ./cmd/gate`), backed by leaf packages `internal/guard/gate{core,hygiene,quick,identity,release}` (enforced by `gate*-leaf` rules in `internal/layout/imports.json` and `TestGraders_arePure`) | root |
 | `cmd/lint/` | CI's staticcheck, pinned and verified | root |
+| `cmd/repotool/` | the repository tools (`go run ./cmd/repotool <subcommand>`): the day loop (`touched`), the timing lock and night queue (`timing-lock`, `night`), the citation and book lints, task-doc ledgers, the peer benchmark harness (`bench-peer`, `bench-peer-prefill`), the changelog and site-build steps | root |
+| `cmd/testcmdtags/` | checks that a `go test` command line's tags compile the tests it names | root |
 | `cmd/hostmem/`, `cmd/prequant/` | prints the memory figure the fit guard uses; builds a `.giw` bundle from a GGUF | root |
 | `cmd/claude-guard/` | the Claude Code PreToolUse hook that refuses commands the repo rules forbid | root |
 | `demo/chat/` | `goinfer-chat`, the single-shot chat binary (`build-embed.sh` bakes a model in) | root |
 | `backend/{webgpu,cuda,metal}/cmd/{chat,serve}/` | the same two programs built with a backend | the backend module |
+| `backend/cuda/cmd/nvrtc-compile/` | compiles a `.cu` kernel to PTX through NVRTC (`backend/cuda/build_ptx.sh`) | `backend/cuda` |
 | `demo/agent/cmd/` | `agent-web`, `stdlib-agent`, `ken-stub` | `demo/agent` |
 | `apps/site/cmd/build/` | the website generator (`site.yml` builds and deploys it) | `site` |
 | `apps/examples/{confidence,embed,invoice,structured}/` | runnable library examples, each a `main` package with a test | root |
@@ -155,7 +190,7 @@ Not part of the library; nothing in the root imports them. `sdktest/`, `site/` a
 | Path | What it is |
 |---|---|
 | `testdata/` | tiny deterministic checkpoints (committed, see `.gitignore` exceptions), goldens (`*_golden.json[.gz]`), `assets.json` (heavy-test assets), `env_reads.txt`, `gate/`, `decisions/` |
-| `decoder/selftestdata/` | embedded copies of three tiny checkpoints for the startup GPU self-test |
+| `decoder/selftestdata/` | the tiny checkpoints embedded for the startup GPU self-test |
 | `<pkg>/testdata/` | per-package fixtures (for example `chat/testdata/`) |
 | `docs/measurements/`, `docs/completed/` | dated measurement records and archived task docs |
 
@@ -167,21 +202,25 @@ records. The queues, task docs, plans and the generated citation index are in a 
 
 ## scripts/
 
-About 316 files, referenced by path from CI, skills, the night runner and docs: do not rename or move them. By prefix:
+58 files: shell glue, the git hooks, a few fixture generators and their prompt data. The repository tools that used to be
+Python scripts here are `go run ./cmd/repotool <subcommand>` (the script name with hyphens: `touched`, `timing-lock`,
+`night`, `citation-lint`, `bench-peer`, `task-docs`, ...). Files are referenced by path from CI, skills, the night runner
+and docs: do not rename or move them. By prefix:
 
 | Prefix or name | What it is |
 |---|---|
-| `pin_*` (about 160) | regenerate a tiny fixture or a golden from the HuggingFace reference; the file names the fixture |
-| `bench_*` | benchmark drivers; `bench_peer.py` is the same-session peer comparison, `bench_compare.sh` goinfer-versus-goinfer |
-| `test_*` | tests of the scripts themselves (Python) |
-| `touched.py`, `touched_scans.py` | the day loop: build, vet and test what the diff touches |
-| `timing_lock.py`, `night.py`, `install-night-agent.sh` | the timing lock and the night queue |
-| `hostmem.py`, `mem_darwin.py` | memory: `cmd/hostmem`'s figures for the scripts, and the Mac memory instrument (a served model through two long prompts) |
-| `queue_citation_lint.py`, `book_link_lint.py`, `comment_census.py`, `readme_counts_check.py`, `doc_id_collisions.py`, `ci_checks.py` | lints (some run from the pre-push hook, `pre-push.sh`) |
-| `task_docs.py`, `doc_review_staleness.py` | task-doc ledgers and archiving (the docs are read from the notes checkout) |
-| `webui*` | browser gates for the web UI |
-| `s14*`, `s896*`, `g31*`, `q3vlmoe*`, `gemma4*` and other task-named files | one-off graders and probes from a named task |
-| `make_work.sh` | creates `go.work` from `go.work.example` |
+| `pre-push.sh`, `pre_push_range.sh`, `install-git-hooks.sh` | the pre-push hook and its installer |
+| `make_work.sh`, `worktree_fixtures.sh` | creates `go.work` from `go.work.example`; copies the gitignored test fixtures into a fresh worktree |
+| `refresh_parity_hashes.sh`, `preflight_family.sh`, `regen_matrices.sh` | the parity-hash refresh, the model-family preflight, and the generated capability tables |
+| `bench_compare.sh`, `readbw*.c`, `prompts*.json`, `s896_prompts.json`, `w4_transcript_*.json` | goinfer-versus-goinfer benchmarks, a DRAM read-bandwidth probe, and benchmark prompt data (the peer comparison is `cmd/repotool bench-peer`) |
+| `install-night-agent.sh`, `serve_logged.sh`, `swap_killwatch.sh` | the night-queue service installer, a server wrapper that keeps its log, and an out-of-process swap kill switch |
+| `ci_docs_only.sh`, `ci_fail_summary.sh`, `ci_skip_count.sh`, `check_asset_vcs.sh`, `check_release_assets.sh`, `apidiff_check.sh`, `readme_smoke.sh` | CI and release checks |
+| `build_book_src.sh`, `build_webgpu_serve.sh` | build steps for the book site and the WebGPU server |
+| `webui*`, `webui-gate/` | browser gates for the web UI |
+| `aikit_surface/` | the rules for the aikit API-surface check |
+| `layout/` | the scripts that made the Tier 2 layout moves |
+| `*.py` (`chatml_tiny_fixture.py`, `mk_phi3_synth.py`, `gptoss_hf_oracle.py`, `inkling2/`, ...) | fixture and input generators kept for a committed fixture; new goldens come from refforward (`CLAUDE.md` § Tests) |
+| `s10j_served_reference.sh` and other task-named files | one-off graders and probes from a named task |
 
 ## Release files
 

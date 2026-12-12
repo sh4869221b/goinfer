@@ -19,11 +19,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/goinfer/internal/runtime/giwcodec"
 )
 
 // populated reports whether a LayerWeights field holds anything, for the kinds this struct uses.
@@ -70,7 +71,7 @@ var censusList = []string{
 	"../testdata/qwen3asr-tiny", // S14.3: Qwen3-ASR's decoder in the real checkpoint layout (thinker.*, nested config)
 	"../testdata/voxtral-tiny",  // S14.4b: Voxtral's text decoder in the real checkpoint layout (language_model.*, nested text_config, untied head, head_dim != hidden/heads)
 	// llama-tiny: the plain `llama` arch has no other tiny fixture (only goldens and the gitignored llama3.2-1b /
-	// tinyllama-awq / tinyllama-gptq, none tiny). scripts/pin_llama_tiny.py regenerates it.
+	// tinyllama-awq / tinyllama-gptq, none tiny). the llama_tiny pin script (refforward's docs/anchors.md) regenerates it.
 	"../testdata/llama-tiny",
 	// qwen3moe-tiny / granite-dense-tiny: QK-norm + MoE with no shared expert, and llama + scalar multipliers; no other
 	// censused fixture exercises either combination.
@@ -95,6 +96,7 @@ var censusList = []string{
 	// olmo_hybrid-tiny: mixed NormPlacement per layer kind on top of the DeltaNet state qwen35-tiny already round-trips;
 	// listed per the census's own default.
 	"../testdata/olmo_hybrid-tiny",
+	"testdata/olmicro-tiny",
 	// bailing_hybrid-tiny: a third hybrid-cache shape (KDA's per-head conv-window triple + matrix state, alongside MLA's
 	// latent cache on the same family's other layers); listed per the census's own default.
 	"../testdata/bailing_hybrid-tiny",
@@ -109,6 +111,43 @@ var censusList = []string{
 	// flint-tiny: generic-path AttnSinks (LayerWeights.AttnSinks on a non-gptoss family) +
 	// per-layer NoPE + dense prefix + sigmoid-routed MoE + ungated shared expert.
 	"../testdata/flint-tiny",
+	// inkling2-loop-tiny: Inkling2Head, Inkling2LayerWeights (clips, rel bias, convs, depth-mix queries, loop controllers),
+	// and physical-layer deduplication across loop visits.
+	"testdata/inkling2-loop-tiny/inkling2-loop-tiny.gguf",
+	// qwen4-moe-tiny: Qwen4Head (4-stream gated residual hyper-connections, QSA indexer, PLE n-gram embedding).
+	"testdata/qwen4-moe-tiny",
+	// aion-instruct-tiny: pre-norm GQA with per-head QK-norm, irregular sliding/full layer_types, per-layer-type YaRN RoPE.
+	"testdata/aion-instruct-tiny",
+	// lfm3-tiny: tri-hybrid conv + sliding/full GQA, head-wise sigmoid gate, zero-tail partial RoPE, sandwich norms.
+	"testdata/lfm3-tiny",
+	// glm4-tiny: Sandwich4 RMSNorm, fused gate_up, QKV bias, 50% partial pairwise RoPE.
+	"testdata/glm4-tiny",
+	// exaone4-tiny: NormPostOnly, per-head QK-norm, 3:1 sliding + NoPE full attention.
+	"testdata/exaone4-tiny",
+	// olmo2-tiny: NormPostOnly, whole-vector QK-norm, full attention with standard RoPE.
+	"testdata/olmo2-tiny",
+	// starcoder2-tiny: LayerNorm with biases, GQA, sliding window, QKV/O/MLP biases, non-gated GELU-tanh MLP.
+	"testdata/starcoder2-tiny",
+	// granitemoe-tiny: pure GQA + routed SwiGLU MoE + Granite multipliers (no Mamba, no shared expert).
+	"testdata/granitemoe-tiny",
+	// gpt-bigcode-tiny: LayerNorm, learned pos, MQA fused c_attn, non-gated GELU-tanh MLP.
+	"testdata/gpt-bigcode-tiny",
+	// qwen1-tiny: RMSNorm, MHA fused c_attn with bias, NeoX RoPE, SwiGLU (w2 gate, w1 up).
+	"testdata/qwen1-tiny",
+	// Wave 4 modern dense families: arcee (non-gated ReLU²), seed_oss (QKV bias), ernie4_5 & helium (pairwise RoPE).
+	"testdata/arcee-tiny",
+	"testdata/seed-oss-tiny",
+	"testdata/ernie4-5-tiny",
+	"testdata/helium-tiny",
+	// Wave 7 dense families: stablelm (LayerNorm+bias+partial RoPE), olmo (parameter-free LayerNorm), hunyuan_v1_dense (post-RoPE QK-norm).
+	"testdata/stablelm-tiny",
+	"testdata/olmo-tiny",
+	"testdata/hunyuan-dense-tiny",
+	// Wave 9 MoE + dense families: olmoe, dots1, glm, hunyuan_v1_moe.
+	"testdata/olmoe-tiny",
+	"testdata/dots1-tiny",
+	"testdata/glm1-tiny",
+	"testdata/hunyuan-moe-tiny",
 }
 
 // censusExcluded names a committed model fixture the census deliberately does NOT round-trip, with the reason. Every
@@ -136,7 +175,7 @@ var censusExcluded = map[string]string{
 	"llama-attnfa-tiny":      "plain llama arch, same per-layer field set llama-tiny already covers (GQA, SwiGLU, RMSNorm) — it differs only in geometry (hidden_size 512, head_dim 128, vs llama-tiny's 64/16), chosen to clear Metal's canUseAttnFA hd==128 dispatch guard. Its job is metal/snapshot_golden_test.go's attention_fa coverage, not this census.",
 	"qwen35vl-tiny":          "a Qwen3_5ForConditionalGeneration fixture (P8a): a 4-layer qwen3_5_text decoder (3 linear_attention + 1 full_attention, hidden 64) plus a `visual.*` vision tower. The decoder half has exactly the per-layer field set qwen3_5-tiny already covers (Gated DeltaNet + gated attention), and the tower is an encoder — no LayerWeights to census, same as siglip-tiny and gemma4-vision-tiny. Its job is the P8a image-seam and tower tests, not this census.",
 	"gemma2-hd-tiny":         "gemma2-tiny with query_pre_attn_scalar == head_dim, the rule a GGUF can express (its .gguf copy is on the list); the same per-layer fields as gemma2-tiny, which is on the list.",
-	"qwen3_5-tiny-normw":     "qwen3_5-tiny with a random final-norm weight and every other tensor identical (scripts/pin_prompt_hidden.py, D2). The final norm is MODEL-level state, which this per-layer census does not reflect over; its per-layer fields are exactly qwen3_5-tiny's, which is on the list.",
+	"qwen3_5-tiny-normw":     "qwen3_5-tiny with a random final-norm weight and every other tensor identical (a frozen fixture, D2). The final norm is MODEL-level state, which this per-layer census does not reflect over; its per-layer fields are exactly qwen3_5-tiny's, which is on the list.",
 	"qwen3moe-tiny-k3":       "same qwen3_moe field set qwen3moe-tiny already covers — it differs only in num_experts_per_tok (3 vs 2), needed because float addition of exactly 2 terms is exactly commutative, so a k=2 fixture cannot catch an accumulation-order regression. Its job is cuda/moe_expert_major_test.go's bit-identity gate, not this census.",
 
 	// The Linux box's nine local drops (549 MB to 17 GB), recorded as decisions rather than re-reported every run. Two
@@ -178,7 +217,7 @@ func TestSerializeCensus_noSilentFieldDrop(t *testing.T) {
 				t.Skipf("load: %v", err)
 			}
 			defer m.Close()
-			if e := canSerialize(m.w.arch); e != nil {
+			if e := giwcodec.CanSerialize(m.w.Arch); e != nil {
 				t.Skipf("refused (a correct answer): %v", e)
 			}
 			blob, err := SerializeWeights(m.w, "census")
@@ -319,7 +358,7 @@ func TestSerializeCensus_everyFixtureIsListedOrExcluded(t *testing.T) {
 			unverifiable++
 		}
 	}
-	sort.Strings(untrackedExtra)
+	slices.Sort(untrackedExtra)
 	t.Logf("%d fixture(s) present here, %d of them tracked (the asserted scope); %d exclusion(s), "+
 		"%d naming gitignored fixtures absent here", len(found), nTracked, len(censusExcluded), unverifiable)
 	if len(untrackedExtra) > 0 {

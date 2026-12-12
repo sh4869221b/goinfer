@@ -25,6 +25,8 @@ type Support struct {
 	ResidualScale  bool // a residual add with a Scale other than 0 or 1
 	DeltaNegEigval bool // DeltaNet's write gate widened to [0, 2)
 	DeltaONormEps  bool // DeltaNet's output norm at an epsilon of its own
+	OutGateSigmoid bool // OpOutGate with sigmoid activation (olmicro, lfm3, spark2_5)
+	MoEGroupMax    bool // a MoE router that scores an expert group by its single best expert (MoEConfig.GroupMaxScore)
 
 	// The placements and forms of the generic layer, and the embedding stage.
 	SandwichNorm  bool // a norm on a sublayer's output (the post-attention or post-MLP slot)
@@ -150,16 +152,19 @@ func (s *Support) gaps(o *Op) []string {
 	add(o.Kind == OpDeltaNet && o.Delta.NegEigval && !s.DeltaNegEigval, "does not implement DeltaNet's widened write gate (NegEigval)")
 	add(o.Kind == OpDeltaNet && o.Delta.ONormEps != 0 && o.Delta.ONormEps != o.Delta.Eps && !s.DeltaONormEps,
 		"does not implement DeltaNet's own output-norm epsilon (%g, beside %g)", o.Delta.ONormEps, o.Delta.Eps)
+	add(o.Kind == OpOutGate && (!o.Gate.Sigmoid || !s.OutGateSigmoid), "does not implement this attention output gate")
+	add(o.Kind == OpFFN && o.FFN.MoE.NGroup > 1 && o.FFN.MoE.GroupMaxScore && !s.MoEGroupMax,
+		"does not implement a router that scores an expert group by its best expert (DeepSeek-V2 group_limited_greedy)")
 	return out
 }
 
 // Metal is the Metal resident's table. Its walker is metal's layerStepsOf.
 var Metal = &Support{
 	Backend: "metal",
-	Kinds: []OpKind{OpNorm, OpProjQKV, OpQKNorm, OpRope, OpAttnTemp, OpAttention, OpProjO, OpFFN, OpResidual, OpMLA, OpMamba2,
-		OpDeltaNet, OpGatedAttn, OpGemma4Attn, OpGemma4MoE, OpPLE, OpLayerScale},
+	Kinds: []OpKind{OpNorm, OpProjQKV, OpQKNorm, OpRope, OpAttnTemp, OpAttention, OpOutGate, OpProjO, OpFFN, OpResidual, OpMLA, OpMamba2,
+		OpDeltaNet, OpShortConv, OpGatedAttn, OpGemma4Attn, OpGemma4MoE, OpPLE, OpLayerScale, OpInkling2},
 	FFN: map[FFNForm][]ActKind{
-		FfnGated:       {ActSiLU, ActGeluTanh},
+		FfnGated:       {ActSiLU, ActGeluTanh, ActGelu},
 		FfnNonGated:    {ActGeluTanh, ActSiLU, ActReLU2},
 		FfnMoE:         {ActSiLU, ActGeluTanh},
 		FfnGptOss:      {ActSiLU, ActGeluTanh},
@@ -167,11 +172,11 @@ var Metal = &Support{
 	},
 	QKNorms:      []QKNormForm{QKRMS},
 	Ropes:        []RopeKernel{RopeAtKernel},
-	PairwiseRope: true,
-	AttnWindow:   true, AttnSoftcap: true, QKNormWhole: true,
-	SandwichNorm: true, PostOnlyNorm: true, ParallelBlock: true, LayerNorm: true, OutBias: true, LearnedPos: true,
+	PairwiseRope: true, OutGateSigmoid: true,
+	AttnWindow: true, AttnSoftcap: true, QKNormWhole: true,
+	SandwichNorm: true, PostOnlyNorm: true, ParallelBlock: true, LayerNorm: true, OutBias: true, LearnedPos: true, ResidualScale: true,
 	DeltaNegEigval: true, DeltaONormEps: true, // delta_gates' betaScale and the gated norm's own epsilon (uDnBetaScale, uDnONormEps)
-	RecurrentSlots: []OpKind{OpDeltaNet, OpMamba2}, // metal's useKVSlot binds each slot's own Gated-DeltaNet and Mamba-2 windows and states
+	RecurrentSlots: []OpKind{OpDeltaNet, OpMamba2, OpShortConv}, // metal's useKVSlot binds each slot's own Gated-DeltaNet and Mamba-2 windows and states, and short-conv windows
 }
 
 // MetalStep is the table of Metal's multi-sequence step (metal/batch.go, the batched multi-sequence decode): one layer shape, pre-norm
@@ -205,9 +210,12 @@ var (
 
 // withNonGatedReLU2 is s, a copy, with the step's non-gated FFN block at ReLU².
 func withNonGatedReLU2(s *Support) *Support {
-	s.FFN = maps.Clone(s.FFN)
-	s.FFN[FfnNonGated] = []ActKind{ActReLU2}
-	return s
+	c := *s
+	ffn := make(map[FFNForm][]ActKind, len(s.FFN)+1)
+	maps.Copy(ffn, s.FFN)
+	ffn[FfnNonGated] = []ActKind{ActReLU2}
+	c.FFN = ffn
+	return &c
 }
 
 // MetalStepGemma4 is MetalStep with the step's per-row Gemma 4 layers: Gemma 4 attention, its dense FFN, its per-layer
@@ -242,22 +250,22 @@ func (f FFNForm) String() string {
 // per layer.
 var CUDA = &Support{
 	Backend: "cuda",
-	Kinds: []OpKind{OpNorm, OpProjQKV, OpQKNorm, OpRope, OpAttnTemp, OpAttention, OpProjO, OpFFN, OpResidual, OpMLA, OpMamba2,
-		OpDeltaNet, OpGatedAttn, OpGemma4Attn, OpGemma4MoE, OpPLE, OpLayerScale},
+	Kinds: []OpKind{OpNorm, OpProjQKV, OpQKNorm, OpRope, OpAttnTemp, OpAttention, OpOutGate, OpProjO, OpFFN, OpResidual, OpMLA, OpMamba2,
+		OpDeltaNet, OpShortConv, OpGatedAttn, OpGemma4Attn, OpGemma4MoE, OpPLE, OpLayerScale, OpInkling2},
 	FFN: map[FFNForm][]ActKind{
-		FfnGated:       {ActSiLU, ActGeluTanh},
-		FfnNonGated:    {ActReLU2},
+		FfnGated:       {ActSiLU, ActGeluTanh, ActGelu},
+		FfnNonGated:    {ActReLU2, ActGeluTanh},
 		FfnMoE:         {ActSiLU},
 		FfnGptOss:      {ActSiLU},
 		FfnGemma4Dense: {ActGeluTanh},
 	},
 	QKNorms:      []QKNormForm{QKRMS},
 	Ropes:        []RopeKernel{RopeAtKernel},
-	PairwiseRope: true,
-	AttnWindow:   true, AttnSoftcap: true, QKNormWhole: true,
-	SandwichNorm: true, PostOnlyNorm: true, ParallelBlock: true, LayerNorm: true, OutBias: true,
+	PairwiseRope: true, OutGateSigmoid: true,
+	AttnWindow: true, AttnSoftcap: true, QKNormWhole: true,
+	SandwichNorm: true, PostOnlyNorm: true, ParallelBlock: true, LayerNorm: true, OutBias: true, LearnedPos: true, ResidualScale: true,
 	DeltaNegEigval: true, DeltaONormEps: true,
-	RecurrentSlots: []OpKind{OpDeltaNet, OpMamba2}, // UseKVSlot binds each slot's own Gated-DeltaNet and Mamba-2 window and state
+	RecurrentSlots: []OpKind{OpDeltaNet, OpMamba2, OpShortConv}, // UseKVSlot binds each slot's own Gated-DeltaNet and Mamba-2 window and state, and short-conv window
 }
 
 // CUDAStep is the table of CUDA's multi-sequence step (cuda/batchstep.go, the batched multi-sequence decode): what its rows run through
@@ -268,7 +276,7 @@ var CUDAStep = func() *Support {
 	s := *CUDA
 	s.Backend = "cuda's batched step"
 	s.Kinds = slices.DeleteFunc(slices.Clone(CUDA.Kinds), func(k OpKind) bool {
-		return k == OpMLA || k == OpMamba2 || k == OpDeltaNet || k == OpGemma4MoE
+		return k == OpMLA || k == OpMamba2 || k == OpDeltaNet || k == OpShortConv || k == OpGemma4MoE || k == OpInkling2 || k == OpOutGate
 	})
 	s.FFN = map[FFNForm][]ActKind{}
 	for f, acts := range CUDA.FFN {

@@ -41,6 +41,24 @@ func TestKQuantGemv_matchesCuDefine(t *testing.T) {
 	}
 }
 
+// TestPrefillG32_matchesCuDefines holds PrefillG32Rows and PrefillG32MT to prefill_g32.cu's RN and MT, so a change to one side
+// alone fails here instead of launching the per-32 rows GEMVs with a grid that skips or repeats rows.
+func TestPrefillG32_matchesCuDefines(t *testing.T) {
+	b, err := os.ReadFile("../../prefill_g32.cu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]int{"RN": PrefillG32Rows, "MT": PrefillG32MT} {
+		m := regexp.MustCompile(`(?m)^#define ` + name + ` (\d+)$`).FindSubmatch(b)
+		if m == nil {
+			t.Fatalf("prefill_g32.cu has no #define %s", name)
+		}
+		if got, _ := strconv.Atoi(string(m[1])); got != want {
+			t.Errorf("prefill_g32.cu defines %s %d; launchgeom has %d", name, got, want)
+		}
+	}
+}
+
 // TestGemmMMA_matchesCuDefines holds the GemmMMA* tile constants to gemm_w4a8_mma.cu's defines (GemmMMAThreads to GWARPS*32),
 // so a change to one side alone fails here instead of launching the kernel with a grid or shared-memory size it does not use.
 func TestGemmMMA_matchesCuDefines(t *testing.T) {
@@ -59,6 +77,28 @@ func TestGemmMMA_matchesCuDefines(t *testing.T) {
 		}
 		if got, _ := strconv.Atoi(string(m[1])); got*want.unit != want.value {
 			t.Errorf("gemm_w4a8_mma.cu defines %s %d (x%d = %d); launchgeom has %d", name, got, want.unit, got*want.unit, want.value)
+		}
+	}
+}
+
+// TestGemmTC80_matchesCuDefines holds GemmTC80Threads and GemmTC80BN to gemm_w4a8_tc80.cu's TC_WARPS (32 threads and 16
+// weight rows a warp), and GemmTC80Tile's tiles to the kernel's entry points.
+func TestGemmTC80_matchesCuDefines(t *testing.T) {
+	b, err := os.ReadFile("../../gemm_w4a8_tc80.cu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^#define TC_WARPS (\d+)\b`).FindSubmatch(b)
+	if m == nil {
+		t.Fatal("gemm_w4a8_tc80.cu has no #define TC_WARPS")
+	}
+	if w, _ := strconv.Atoi(string(m[1])); w*32 != GemmTC80Threads || w*16 != GemmTC80BN {
+		t.Errorf("gemm_w4a8_tc80.cu defines TC_WARPS %d; launchgeom has %d threads, %d rows", w, GemmTC80Threads, GemmTC80BN)
+	}
+	for _, rows := range []int{1, 16, 17, 32, 33, 48, 49, 64, 65, 128, 512} {
+		bm := GemmTC80Tile(rows)
+		if !regexp.MustCompile(`__global__ void __launch_bounds__\(TC_WARPS \* 32\) gemm_w4a8_tc80_bm` + strconv.Itoa(bm) + `\(`).Match(b) {
+			t.Errorf("GemmTC80Tile(%d) = %d, but gemm_w4a8_tc80.cu emits no gemm_w4a8_tc80_bm%d", rows, bm, bm)
 		}
 	}
 }

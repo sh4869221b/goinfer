@@ -5,12 +5,14 @@ package cuda
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sync/atomic"
 	"time"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
-	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/internal/runtime/program"
+	"github.com/townsendmerino/goinfer/internal/runtime/residency"
 
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/launchgeom"
 )
@@ -113,7 +115,7 @@ func (p *prefillPass) ai(n int) Buffer {
 func (p *prefillPass) allocScratch() error {
 	r, M, hidden, inter, maxQDim, maxKvDim := p.r, p.M, p.hidden, p.inter, p.maxQDim, p.maxKvDim
 	p.xB = p.af(M * hidden)
-	p.aqB, p.aScB = p.ai(M*hidden/4), p.af(M)
+	p.aqB, p.aScB = p.ai(M*hidden/4), p.af(M*r.actScaleLen(hidden))
 	p.qBb, p.kBb, p.vBb = p.af(M*maxQDim), p.af(M*maxKvDim), p.af(M*maxKvDim)
 	p.cctxB = p.af(M * maxQDim)
 	if p.rows != nil {
@@ -128,10 +130,10 @@ func (p *prefillPass) allocScratch() error {
 			p.psScB, p.psInvB = p.af(p.psRows*r.nH*p.psStride), p.af(p.psRows*r.nH)
 		}
 	}
-	p.cqB, p.cScB = p.ai(M*maxQDim/4), p.af(M)
-	p.mqB, p.mScB = p.ai(M*hidden/4), p.af(M)
+	p.cqB, p.cScB = p.ai(M*maxQDim/4), p.af(M*r.actScaleLen(maxQDim))
+	p.mqB, p.mScB = p.ai(M*hidden/4), p.af(M*r.actScaleLen(hidden))
 	p.gOb, p.uOb = p.af(M*inter), p.af(M*inter)
-	p.dqB, p.dScB = p.ai(M*inter/4), p.af(M)
+	p.dqB, p.dScB = p.ai(M*inter/4), p.af(M*r.actScaleLen(inter))
 	// Gated-DeltaNet families (qwen3_5 / qwen3_5_moe / qwen3_next): the M-row buffers the recurrence reads row
 	// by row, and the softmax layers' double-width q projection and output gate.
 	if r.dnet != nil {
@@ -170,12 +172,12 @@ func (p *prefillPass) uploadInputs() error {
 		if a, b := max(ds.start, startPos), min(ds.start+ds.n, startPos+M); a < b {
 			imgOff, imgN := (a-startPos)*hidden, (b-a)*hidden
 			p.dsOff, p.dsN = imgOff, imgN
-			if deepDefectForTest == deepDefectTextRows {
+			if p.r.deepDefectForTest == deepDefectTextRows {
 				p.dsOff, p.dsN = 0, M*hidden
 			}
 			for _, set := range ds.sets {
 				rows := set[(a-ds.start)*hidden : (b-ds.start)*hidden]
-				if deepDefectForTest == deepDefectTextRows { // planted defect: the set added to the text rows too (the image rows' values cycled over the whole pass)
+				if p.r.deepDefectForTest == deepDefectTextRows { // planted defect: the set added to the text rows too (the image rows' values cycled over the whole pass)
 					rows = make([]float32, M*hidden)
 					for i := range rows {
 						rows[i] = set[(a-ds.start)*hidden+i%imgN]
@@ -363,27 +365,11 @@ func (p *prefillPass) stepAttn(l int, Ly *cudaLayer, g *prefillLayerGeom) error 
 		return e
 	}
 	r.profToc(gemvCat, t)
-	// per-head Q/K RMSNorm BEFORE rope (Qwen3): in place on qBb/kBb, one block per (head,token).
-	// Bit-identical to the decode qk_norm applied per token (same f64 reduction, same addOne).
-	if aw.QKNorm {
+	// per-head Q/K RMSNorm BEFORE rope (Qwen3), in place on qBb/kBb. A post-RoPE family's norm follows the rotation instead:
+	// ordAttn's, or the step rows' in stepAttnRows.
+	if aw.QKNorm && !aw.QKNormPostRoPE {
 		t = r.profTic()
-		addOne := int32(0)
-		if aw.QKNormParams.AddOne {
-			addOne = 1
-		}
-		qkNH, qkNKV, qkHD := r.nH, nKV, hd
-		if aw.QKNormParams.Whole {
-			qkNH, qkNKV, qkHD = 1, 1, r.nH*hd
-		}
-		kNormW := Ly.kNorm
-		if Ly.kvShared {
-			// Q only: nKV=0 launches no K blocks, and a shared layer has no k_norm weight to bind (an empty Buffer is a nil deref).
-			qkNKV, kNormW = 0, Ly.qNorm
-		}
-		if e := r.launch(r.bQKN, LaunchConfig{GridX: uint32(qkNH + qkNKV), GridY: uint32(M), GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 128 * 8},
-			Arg(qBb), Arg(kBb), Arg(Ly.qNorm), Arg(kNormW),
-			gpu.ArgValue(int32(qkNH)), gpu.ArgValue(int32(qkNKV)), gpu.ArgValue(int32(qkHD)),
-			gpu.ArgValue(r.eps), gpu.ArgValue(addOne), gpu.ArgValue(int32(M))); e != nil {
+		if e := r.qkNormRows(Ly, qBb, kBb, nKV, hd, M); e != nil {
 			return e
 		}
 		r.profToc(glueCat, t)
@@ -491,6 +477,18 @@ func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPo
 		}
 		ropeErr = r.launch(r.bRopeKV, ropeCfg, append(append([]gpu.KernelArg{}, ropeArgs...), qTemp)...)
 	}
+	if ropeErr == nil && Ly.qkNormPostRoPE() {
+		// rope_kv stored K unnormed, so after the norm it runs again to store K as attention reads it. Under zero inverse
+		// frequencies it rotates by zero, which leaves q, k and the V rows as they are.
+		ropeErr = r.qkNormRows(Ly, qBb, kBb, ropeNKV, hd, M)
+		if ropeErr == nil && ropeNKV > 0 {
+			ropeErr = r.launch(r.bRopeKV, ropeCfg,
+				Arg(qBb), Arg(kBb), Arg(vBb), Arg(r.noRotation), Arg(r.kvK(l)), Arg(r.kvV(l)), Arg(r.kvT(l)),
+				gpu.ArgValue(int32(r.nH)), gpu.ArgValue(int32(ropeNKV)), gpu.ArgValue(int32(hd)),
+				gpu.ArgValue(int32(startPos)), gpu.ArgValue(int32(rhalf)), gpu.ArgValue(int32(M)),
+				gpu.ArgValue(float32(1)), ArgNull())
+		}
+	}
 	if ropeErr == nil {
 		ropeErr = r.kvStore8(l, kBb, vBb, ropeNKV, hd, startPos, M)
 	}
@@ -533,7 +531,7 @@ func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPo
 	if laneFrom == 0 {
 		// every row is a lane row: the exact attention launch is skipped and the lane below writes the whole context buffer
 	} else if img {
-		if psStride > 0 && r.prefillSplitKVServes(maxNWin) {
+		if psStride > 0 && r.prefillSplitKVServes(Ly, maxNWin, true) {
 			if r.spanPass && Ly.window > 0 {
 				// the row-batched kernels keep Gemma 3's window rule, which drops a span row's reach-back to its span start
 				return fmt.Errorf("cuda prefill: layer %d (sliding) span attention at %d keys needs the row-batched kernels: %w", l, maxNWin, errPrefillDeclined)
@@ -600,7 +598,7 @@ func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPo
 			attnErr = r.launch(r.bAttnFused128, fcfg, r.kvScaled(l, attnArgs...)...)
 			r.fastAttnLaunches++
 		}
-	} else if psStride > 0 && r.prefillSplitKVServes(maxNWin) {
+	} else if psStride > 0 && r.prefillSplitKVServes(Ly, maxNWin, false) {
 		attnErr = r.prefillSplitKVAttn(l, startPos, M, qBb, cctxB, psScB, psInvB, psStride, psRows, Buffer{}, 0)
 	} else {
 		attnErr = r.launch(r.bAttn, LaunchConfig{GridX: uint32(r.nH), GridY: uint32(M), GridZ: 1,
@@ -760,9 +758,9 @@ func (p *prefillPass) deepstackAdd(l int) error {
 	r, xB, dsBufs, dsOff, dsN := p.r, p.xB, p.dsBufs, p.dsOff, p.dsN
 	// DeepStack: after decoder layer l, set l is added to the image rows, as the CPU prefill does (addDeepstack; HF's
 	// hidden_states[visual_pos_masks] += deepstack_visual_embeds[l]).
-	if dsN > 0 && deepDefectForTest != deepDefectNotAdded {
+	if dsN > 0 && p.r.deepDefectForTest != deepDefectNotAdded {
 		k := l
-		if deepDefectForTest == deepDefectOneLayerLate {
+		if p.r.deepDefectForTest == deepDefectOneLayerLate {
 			k = l - 1 // set l-1 added after layer l: every set one layer late, set 0 never early
 		}
 		if k >= 0 && k < len(dsBufs) {
@@ -810,7 +808,7 @@ func (p *prefillPass) tailResidualAll() error {
 	}
 	p.outs = make([][]float32, M)
 	for m := range p.outs {
-		p.outs[m] = append([]float32(nil), xhost[m*hidden:(m+1)*hidden]...)
+		p.outs[m] = slices.Clone(xhost[m*hidden : (m+1)*hidden])
 	}
 	return r.launchErr
 }
@@ -858,12 +856,19 @@ func (p *prefillPass) tailLastRow() error {
 			if e := gpu.Download(r.aq, q); e != nil {
 				return e
 			}
-			sc := make([]float32, 1)
+			sc := make([]float32, r.actScaleLen(hidden))
 			if e := gpu.Download(r.aSc, sc); e != nil {
 				return e
 			}
 			row := make([]float32, hidden)
-			linalg.DequantizeRowInt8(q, sc[0], row)
+			if r.actG32 {
+				// One scale a group of 32 (the scale row's first half; the group sums follow).
+				for g := range hidden / 32 {
+					linalg.DequantizeRowInt8(q[32*g:32*g+32], sc[g], row[32*g:32*g+32])
+				}
+			} else {
+				linalg.DequantizeRowInt8(q, sc[0], row)
+			}
 			p.outs[m] = row
 			continue
 		}
@@ -888,7 +893,7 @@ func (p *prefillPass) tailLastRow() error {
 		if e := gpu.ReadToHost(r.logits, r.logitsPinned); e != nil {
 			return e
 		}
-		p.outs[m] = append([]float32(nil), r.logitsHost...)
+		p.outs[m] = slices.Clone(r.logitsHost)
 	}
 	return r.launchErr
 }
@@ -906,7 +911,7 @@ func (p *prefillPass) mapKV() error {
 		}
 		if r.kvStepAbort {
 			// a row took back blocks from a borrower that may be another row of this step: run nothing, so each row can go alone
-			return fmt.Errorf("cuda step: a borrower was stopped while the rows were mapped: %w", decoder.ErrKVPoolFull)
+			return fmt.Errorf("cuda step: a borrower was stopped while the rows were mapped: %w", residency.ErrKVPoolFull)
 		}
 		if c := r.stepChunk; c.rows > 0 {
 			// The chunk's attention is an ordinary pass's without the row-batched exact kernels: a chunk that would need them declines.
@@ -926,4 +931,137 @@ func (p *prefillPass) mapKV() error {
 		return e
 	}
 	return nil
+}
+
+// prefillRun is cudaResident's per-pass prefill state: the pass and its staging block, the learned and default pass widths, the
+// prompt lengths the fast-prefill floor reads, the exact-kernel switches, and the launch counters a test reads.
+type prefillRun struct {
+	// xhostBuf is the contiguous host block a batched pass stages its embeddings in before the upload (prefillCore), grown to the widest pass and reused.
+	xhostBuf []float32
+	// pass is the batched prefill pass in progress (prefillPass), reset by each pass and cleared at its end. Executor goroutine only.
+	pass prefillPass
+	// prefillChunkCap is the LEARNED row budget shared by every batched-prefill caller that has a row-count knob to
+	// shrink: prefillChunked (retries the SAME pass smaller and stores whatever width worked) and PrefillImageLast
+	// (cannot retry a bidirectional image block smaller, since an image OOM is a function of that block's own M, but
+	// halves and stores the budget on OOM so the NEXT image call is caught by its cheap pre-check). 0 until a pass
+	// OOMs, then the width that worked (for the image path, the width to try next). A card that cannot hold the
+	// default chunk is thereby discovered ONCE, not on every prompt, which matters beyond waste: a context taken to
+	// refusal and kept in use can afterwards launch kernels that "return SUCCESS and execute NOTHING"
+	// (docs/code-notes/cuda.md#cudaResident.prefillChunkCap). Atomic because both callers run on their own
+	// CALLER's goroutine (only the per-pass job is serialized through the executor).
+	prefillChunkCap atomic.Int64
+	// prefillWidth is the default pass width the build chose (prefillWidthFor; 0 before the choice, which reads as
+	// prefillDefaultChunk). GOINFER_PREFILL_CHUNK overrides it and prefillChunkCap lowers it (prefillBaseRows).
+	prefillWidth int
+	prof         *prefillProf // non-nil ⇒ PrefillLast times each kernel category (test-only; adds stream syncs)
+	// passPromptLen is the TOTAL prompt length this batched pass belongs to (startPos+M), set once at the top of
+	// prefillCore. The fast-prefill floor is a property of the PROMPT, not of the chunk: prefillChunked splits a long
+	// prompt into passes of <=512 rows, so gating on M alone would judge a 3900-token prompt by its 512-row chunk.
+	// Per-pass mutable state on the resident, the same shape as prof above.
+	//
+	// It is NOT cleared after prefillCore returns: residentDrafter.DraftBlock (cuda/drafter.go) reads it too, via
+	// aboveFastPrefillFloor/bGemvB, and inherits whatever the TARGET's last prefill set. DraftBlock's doc says why
+	// that costs acceptance rate at worst, never correctness.
+	passPromptLen int
+	// forceExactKernels disables useAttnFused/useGemmMMA (the L2/L3 fast levers) for the DURATION of one prefillCore
+	// pass: per-pass mutable state like passPromptLen, set and cleared at prefillCore's own r.do(...) boundary. Those
+	// levers are chosen purely on shape, never on WHO is asking, and they are cosine-close to
+	// gemv_w4a8_rn/attn_batched, not bit-identical: HiddenLast's bit-identity contract and speculative verify's
+	// tailAllLogits/tailAllArgmax tails need decode-identical numerics. So it is true for every prefillCore tail
+	// except tailLastLogits (ordinary single-row-output prefill, where the cosine-gated tolerance applies). The
+	// drafter's own forward (cuda/drafter.go) never touches it: a proposal need not be bit-identical to anything,
+	// only the target's verify of it.
+	forceExactKernels bool
+	// stepChunk is a ragged step's prefill chunk for the duration of its pass (StepRagged); zero otherwise. Executor thread.
+	stepChunk raggedChunk
+	// chunkOrdinary is set by prefillChunked for the duration of a multi-chunk prefill whose FINAL tail is the ordinary tailLastLogits: its non-final passes (tailKVOnly) are part of that
+	// same prompt prefill and must get the same kernels as the final pass. Without it forceExactKernels (tail != tailLastLogits) demoted EVERY non-final chunk to the slow exact path
+	// (docs/measurements/prefill-chunk-demotion-2026-09-21.md). A HiddenLast prefill (tailHiddenLast) leaves it false, so every one of its chunks stays exact.
+	chunkOrdinary bool
+	// chunkPromptLen is the WHOLE prompt's length (startPos + all rows), set by prefillChunked for the duration of a multi-chunk prefill so the fast-prefill floor is judged on the prompt and not on
+	// the prompt-so-far: passPromptLen is startPos+M of THIS pass, so a first chunk narrower than the floor (the OOM-halving path, or GOINFER_PREFILL_CHUNK) would run the exact kernels and
+	// its later chunks the fast ones, mixing numerics inside one prompt (TestPrefillChunked_bitIdentical, chunk=300). Zero outside a chunked prefill.
+	chunkPromptLen int
+	// fastAttnLaunches / fastGemmLaunches count attn_fused and gemm_w4a8_mma launches, so a test can prove WHICH kernels a prefill pass used rather than infer it from timing.
+	fastAttnLaunches, fastGemmLaunches int
+	// raggedAttnLaunches counts attn_ragged launches, so a test can prove a step's rows took the one launch; headRows counts the
+	// rows batchedHeadFull heads, so it can prove a prefill chunk's unread rows took none.
+	raggedAttnLaunches, headRows int
+	// raggedFALaunches and raggedSKLaunches count fa_partial_ragged and splitkv_scores_ragged launches, so a test can prove a step's
+	// flash-lane and split-KV rows took one launch.
+	raggedFALaunches, raggedSKLaunches int
+	exactAttnLaunches                  int // attn_batched launches in a prefill pass, so a test can prove a tile-served layer took none
+	tile128Launches                    int // attn_fused launches that used the 128-row-tile kernel (default for hd128 layers without a window)
+}
+
+// prefillKernels is cudaResident's batched prefill: the row-batched kernels and whether they loaded, the exact attention past
+// attn_batched's bound, the fast levers (L2's fused attention with its tile arms, L3's tensor-core GEMM) and the ragged twins.
+type prefillKernels struct {
+	// qTempRowsB is rope_kv_batched's per-row query-scale table (attnTempRows), sized to the largest batched pass seen; qTempRowsKey is the (startPos, M) it currently holds.
+	qTempRowsB   Buffer
+	qTempRowsCap int
+	qTempRowsKey [2]int
+	// Batched (M=len) prefill pipelines (prefill_batched.ptx), the weight-stationary path. bGemv is the batched W4A8
+	// GEMV; the rest are the M=1 glue kernels with an M dimension, each bit-identical per row. Loaded once at build
+	// (small module).
+	bRN, bRms, bRopeKV, bAttn, bQuant, bSw, bRes Pipeline
+	bW8                                          Pipeline // batched W8A8 GEMV (int8 bundles); nil ⇒ int8 prefill declines
+	// The per-32 rows GEMVs (prefill_g32.cu), bound with the per-32 quantizers into bRms/bQuant/bSw under actG32;
+	// prefillG32Ready says all of them loaded, and without it a per-32 load's prefill declines.
+	bQ5KRows, bQ6KRows, bW8G32Rows Pipeline
+	// bQ4KRowsR4M16 is gemv_q4k_g32_rows at 4 rows a warp in 16-row tiles, for a pass from 9 rows (q4kRowsShape).
+	bQ4KRowsR4M16 Pipeline
+	// bQ4KRowsPF4 / PF8 are the prefetching shapes (q4kRowsPF) at 2 rows a warp in 4- and 8-row tiles, for a pass of 1 to 4 and
+	// of 5 to 8 rows (q4kRowsShape).
+	bQ4KRowsPF4, bQ4KRowsPF8 Pipeline
+	// bQ4KRowsPP4 is q4kRowsPP, the persistent prefetching shape (2 rows a warp, 4-row tiles), launched as ppBlocksPerSM
+	// blocks a SM: a pass of 1 to 4 rows on a weight of at least ppMinWeights, when the SM count is known (q4kRowsShape).
+	bQ4KRowsPP4                 Pipeline
+	prefillG32Ready             bool
+	bQKN                        Pipeline // batched per-head Q/K RMSNorm (qwen3 etc.); loaded with the batched set
+	bNormF32                    Pipeline // batched plain f32 RMSNorm for Gemma sandwich post-norms; loaded with the batched set
+	bLN                         Pipeline // batched mean-centered LayerNorm+quant (layernorm_quant.ptx) for Cohere/Command-R
+	zeroBias                    Buffer   // [hidden] zeros for bias-free layernorm_quant_batched
+	psScores, psSoftmax, psVsum Pipeline // the exact batched-prefill attention past attn_batched's shared-memory bound (prefill_splitkv.cu)
+	psLaunches                  int      // launch groups of it, for tests
+	// The query-head-folded scores and value sum (splitkv_scores_fold, splitkv_vsum_fold): both loaded or both zero.
+	psScoresFold, psVsumFold Pipeline
+	psFold                   splitKVFold
+	// L2: the fused prefill attention, one instantiation per supported head
+	// dim. Zero-valued unless GOINFER_CUDA_FAST_PREFILL selected it AND the module loaded; every selection site
+	// treats the zero Pipeline as "use attn_batched".
+	bAttnFused64, bAttnFused128 Pipeline
+	// Tile-shape arms of attn_fused (attn_fused_bm.cu): 32x64 and 32x32 (query rows x keys), per head dim.
+	// attnTile: 0 = default (128x64 for hd128 layers without a window, else 64x64), -1 = 64x64 everywhere (GOINFER_CUDA_ATTN_FUSED_TILE=64x64), 1/2/3 = force 32x64 / 32x32 / 128x64 (experiment arms).
+	bAttnBM32x64hd64, bAttnBM32x64hd128, bAttnBM32x32hd64, bAttnBM32x32hd128 Pipeline
+	bAttnBM128hd64, bAttnBM128hd128                                          Pipeline
+	attnTile                                                                 int
+	// L3: the tensor-core int4 GEMM. Zero-valued unless selected AND loaded; bGemvB
+	// treats the zero Pipeline as "use gemv_w4a8_rn", which is the exact path.
+	bGemmMMA Pipeline
+	// gemm_w4a8_tc80's token tiles (launchgeom.GemmTC80Tile): sm_80 and newer only, the module does not compile below. Zero
+	// unless fastGemm and loaded; when they are, they take useGemmMMA's passes in place of bGemmMMA (bit-identical to it).
+	bGemmTC16, bGemmTC32, bGemmTC48, bGemmTC64 Pipeline
+	// Per-lever selection: fastAttn drives L2, fastGemm drives L3.
+	fastAttn, fastGemm bool
+	prefillReady       bool // batched kernels loaded; PrefillLast usable
+	// bRopeKVRagged and bAttnRagged are rope_kv_batched's and attn_batched's ragged twins (prefill_batched.cu); zero when not
+	// loaded, when a step's rows take decode's own gap.
+	bRopeKVRagged, bAttnRagged Pipeline
+}
+
+// visionPrefill is cudaResident's image-block, span and m-RoPE batched prefill: their kernels, whether each loaded, the m-RoPE
+// layout, and the DeepStack sets of the call in progress.
+type visionPrefill struct {
+	bAttnImg             Pipeline      // attn_img_batched (attn_img_prefill.ptx) — Gemma 3's bidirectional image-block prefill attention; own module, see cuda/attn_img_prefill.cu
+	imgPrefillReady      bool          // bAttnImg loaded; PrefillImageLast usable. A load failure is not fatal: it stays false and the caller falls back to CPU prefill + UploadKV
+	bAttnSpan            Pipeline      // attn_span_batched (attn_img_prefill.ptx) — Gemma 4's bidirectional span attention (gemma4AttendRange)
+	spanPrefillReady     bool          // bAttnSpan loaded; PrefillSpansLast usable, else it declines to the CPU prefill + UploadKV
+	spanPass             bool          // set by PrefillSpansLast for its passes: every pass's attention is attn_span_batched, with or without a span in it
+	bRopeKVMRoPE         Pipeline      // rope_kv_mrope_batched (rope_mrope_prefill.ptx) — Qwen2.5-VL's m-RoPE batched-prefill rotation; own module, see cuda/rope_mrope_prefill.cu
+	mropePrefillReady    bool          // bRopeKVMRoPE loaded AND this model has MRopeSection; PrefillMRoPELast usable. A load failure (or a non-m-RoPE model) is not fatal: it stays false and the caller falls back to CPU prefill + UploadKV
+	mropeTakesMode       bool          // the bound bRopeKVMRoPE is rope_kv_mrope_batched (takes the layout mode as a final argument), not the pairwise twin (no such argument)
+	mropeMode            int32         // rope_kv_mrope_batched's layout: 0 contiguous sections (Qwen2.5-VL), 1 interleaved per index (Qwen3-VL, Qwen3.5+); mropeSec0/1 mean what rope_mrope_prefill.cu's mrope_pos says for that mode
+	mropeSec0, mropeSec1 int32         // cumulative MRopeSection boundaries (sec0=section[0], sec1=section[0]+section[1]), computed once at build time — see rope_kv_mrope_batched's own doc comment for the (d<sec0)?t:(d<sec1?h:w) rule this feeds
+	deepPlan             *cudaDeepPlan // the DeepStack sets of the PrefillMRoPEDeepstackLast call in progress; nil otherwise
 }

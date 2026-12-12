@@ -3,7 +3,7 @@ package vision
 import (
 	"fmt"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 // alsBF16 rebuilds a projection weight as 16-bit storage: QuantizeBF16 of its f32 values, exact for a weight that came from a
@@ -117,7 +117,7 @@ func TestALS_G0_speed(t *testing.T) {
 		c := e.Cfg
 		grid := [][3]int{{1, 32, 44}}
 		pd := c.InChans * c.TemporalPatchSize * c.PatchSize * c.PatchSize
-		rng := rand.New(rand.NewSource(61))
+		rng := rand.New(rand.NewPCG(61, 0))
 		px := make([]float32, 32*44*pd)
 		for i := range px {
 			px[i] = float32(rng.NormFloat64())
@@ -133,7 +133,6 @@ func TestALS_G0_speed(t *testing.T) {
 		}
 		var bf []linalg.WeightMat
 		for _, w := range f32w {
-			w := w
 			alsBF16(t, &w)
 			bf = append(bf, w)
 		}

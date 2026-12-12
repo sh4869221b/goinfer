@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -351,15 +350,15 @@ func TestI8_real(t *testing.T) {
 		fmt.Fprintf(os.Stderr, "i8 speed %s: one pass %.2fs, blocks of %d %.2fs (ratio %.4f), own block %d %.2fs (ratio %.4f); elapsed %.0fs\n",
 			label, dw.Seconds(), forced, db.Seconds(), db.Seconds()/dw.Seconds(), own, do.Seconds(), do.Seconds()/dw.Seconds(), time.Since(start).Seconds())
 	}
-	sort.Float64s(ratios)
-	sort.Float64s(ownRatios)
+	slices.Sort(ratios)
+	slices.Sort(ownRatios)
 	fmt.Fprintf(os.Stderr, "i8 speed: %d tokens, median blocked / whole %.4f (pairs %v); own block, not graded, %.4f (%v)\n",
 		n, ratios[len(ratios)/2], ratios, ownRatios[len(ownRatios)/2], ownRatios)
 }
 
 // TestPrefillStepsDecline_equalsTheHandChecks (OP4m-d1): prefillStepsDecline, which reads the program's steps, declines the
-// batched pass on exactly the fixtures the two hand checks it replaced did (Gemma 4's MoE block and MLA), among those whose
-// every layer has steps; one without steps never builds resident.
+// batched pass on exactly the fixtures hand checks on the model pick out (Gemma 4's MoE block, MLA, a short-convolution
+// mixer), among those whose every layer has steps; one without steps never builds resident.
 func TestPrefillStepsDecline_equalsTheHandChecks(t *testing.T) {
 	declined := 0
 	eachShapeFixture(t, func(name string, m *decoder.Model) {
@@ -370,7 +369,13 @@ func TestPrefillStepsDecline_equalsTheHandChecks(t *testing.T) {
 			}
 		}
 		_, mla := m.BackendView().MLA()
-		hand := m.BackendView().HasGemma4MoE() || mla
+		_, nL, _, _, _, _, _ := m.Dims()
+		sconv := false
+		for l := range nL {
+			mixer, _ := m.BackendView().Layer(l).Ops()
+			sconv = sconv || mixer == decoder.MixerShortConv
+		}
+		hand := m.BackendView().HasGemma4MoE() || mla || sconv
 		why := prefillStepsDecline(p)
 		if hand != (why != "") {
 			t.Errorf("%s: the hand checks decline %v, the steps %q", name, hand, why)

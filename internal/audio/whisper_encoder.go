@@ -10,8 +10,9 @@ import (
 	"runtime"
 	"sync"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg/elem"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 )
 
 // The Whisper audio encoder, float32 on the CPU: transformers 5.15.0's WhisperEncoder, which Voxtral's audio tower also is (VoxtralEncoder, same modules; its projector is separate).
@@ -57,8 +58,8 @@ type WhisperEncoder struct {
 	defect         int
 	device         WhisperDevice
 	// st is the checkpoint the weights came from. An F32 tensor is a view into its mapping, so the encoder holds the file until Close, the mapping's only release (see
-	// embed.SafetensorsFile.Close).
-	st     *embed.SafetensorsFile
+	// safetensors.SafetensorsFile.Close).
+	st     *safetensors.SafetensorsFile
 	closed bool
 }
 
@@ -127,13 +128,13 @@ func parseWhisperEncoderConfig(raw []byte) (WhisperEncoderConfig, error) {
 }
 
 // openSafetensorsDir opens a checkpoint directory's weights: a shard index when there is one, else model.safetensors.
-func openSafetensorsDir(dir string) (*embed.SafetensorsFile, error) {
-	var st *embed.SafetensorsFile
+func openSafetensorsDir(dir string) (*safetensors.SafetensorsFile, error) {
+	var st *safetensors.SafetensorsFile
 	var err error
 	if idx := filepath.Join(dir, "model.safetensors.index.json"); fileExists(idx) {
-		st, err = embed.OpenSafetensorsShardedMmap(idx)
+		st, err = safetensors.OpenSafetensorsShardedMmap(idx)
 	} else {
-		st, err = embed.OpenSafetensorsMmap(filepath.Join(dir, "model.safetensors"))
+		st, err = safetensors.OpenSafetensorsMmap(filepath.Join(dir, "model.safetensors"))
 	}
 	if err == nil && testHookOpenedCheckpoint != nil {
 		testHookOpenedCheckpoint(st)
@@ -142,7 +143,7 @@ func openSafetensorsDir(dir string) (*embed.SafetensorsFile, error) {
 }
 
 // testHookOpenedCheckpoint, set only by tests, sees each file openSafetensorsDir opens (the lifetime test holds a weak pointer to it).
-var testHookOpenedCheckpoint func(*embed.SafetensorsFile)
+var testHookOpenedCheckpoint func(*safetensors.SafetensorsFile)
 
 // LoadWhisperEncoder reads the encoder from a Whisper checkpoint directory (config.json at the top, or under audio_config, in Whisper's key names or Voxtral's; model.safetensors or a
 // shard index with the tensors under "model.encoder.", "encoder.", "audio_tower." (Voxtral) or no prefix).
@@ -232,7 +233,7 @@ func (e *WhisperEncoder) geluInto(buf []float32) {
 	const chunk = 1 << 14
 	parallelRows((len(buf)+chunk-1)/chunk, func(c0, c1 int) {
 		lo, hi := c0*chunk, min(c1*chunk, len(buf))
-		linalg.GELUContractInto(buf[lo:hi], buf[lo:hi])
+		elem.GELUContractInto(buf[lo:hi], buf[lo:hi])
 	})
 }
 
@@ -246,11 +247,9 @@ func parallelRows(n int, fn func(lo, hi int)) {
 	var wg sync.WaitGroup
 	for k := range w {
 		lo, hi := k*n/w, (k+1)*n/w
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			fn(lo, hi)
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -376,7 +375,7 @@ func (e *WhisperEncoder) attend(q, k, v []float32, n, window int, scale float32)
 			parallelRows(m, func(r0, r1 int) {
 				for i := r0; i < r1; i++ {
 					row := sc[i*m : (i+1)*m]
-					linalg.SoftmaxRowScaledContractInto(row, row, scale)
+					elem.SoftmaxRowScaledContractInto(row, row, scale)
 				}
 			})
 			// out[i][d] = sum_j sc[i][j] * v[lo+j][d]: with vt [hd][n], take the window's columns

@@ -6,26 +6,28 @@
     "deltanet"
   ],
   "own": [
-    "decoder/forward_qwen35.go",
+    "internal/runtime/cpuengine/forward_qwen35.go",
     "decoder/qwen3_5_test.go",
-    "scripts/pin_qwen3_5_forward.py",
-    "decoder/arch_qwen3_5.go",
+    "internal/runtime/families/arch_qwen3_5.go",
     "decoder/generate_vl_qwen35.go",
-    "decoder/gguf_build_qwen35.go"
+    "internal/runtime/vlprep/guards.go",
+    "internal/runtime/vlprep/qwen35.go",
+    "internal/runtime/wbuild/gguf_build_qwen35.go",
+    "decoder/config/config_qwen35.go"
   ],
   "programs": [
     "testdata/qwen35vl-tiny"
   ],
-  "deps_hash": "sha256:56f87b7be05864d613088aea18bcafc409b93a6e77447283c45a7cd746b7b991",
+  "deps_hash": "sha256:277c12b9e400e58fd6defa7aab9a2527d4f4d26f6a6d6c7cf990017368513145",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF bf16 (Qwen/Qwen3.8-27B, Qwen3_5ForConditionalGeneration text path; full model via accelerate disk offload; int8 weights, f32 activations)",
+  "validated_at": "b419e7519",
+  "date": "2026-12-05",
+  "reference": "refforward float64 (Qwen/Qwen3.8-27B text path; int8 weights, f32 activations)",
   "machine": "linux-amd64",
   "method": "real-model-oracle",
   "metrics": {
     "argmax_pct": 100.0,
-    "cosine_min": 0.99989,
-    "cosine_mean": 0.99989
+    "cosine_min": 0.99991,
+    "cosine_mean": 0.99991
   }
 }

@@ -23,11 +23,15 @@ func (L *cudaLayer) routedFFN() bool {
 
 // emitInputNorm launches the single-row input normalisation form on src with weight nrm into quantized activation (qOut, sOut).
 func (r *cudaResident) emitInputNorm(form program.NormForm, src, nrm, qOut, sOut Buffer) error {
+	return r.emitInputNormBias(form, src, nrm, Buffer{}, qOut, sOut)
+}
+
+func (r *cudaResident) emitInputNormBias(form program.NormForm, src, nrm, bias, qOut, sOut Buffer) error {
 	switch form {
 	case program.NormCopy:
-		return r.launch(r.fQ, onecfg(256, 256*4), Arg(src), gpu.ArgValue(int32(r.hidden)), Arg(qOut), Arg(sOut))
+		return r.launch(r.fQ, r.actCfg(256, 256*4, r.hidden), Arg(src), gpu.ArgValue(int32(r.hidden)), Arg(qOut), Arg(sOut))
 	case program.NormLayer:
-		return r.layerNormQuant(src, nrm, qOut, sOut)
+		return r.bLayerNormQuantBiasB(src, nrm, bias, r.hidden, 1, qOut, sOut)
 	default:
 		return r.rms(src, nrm, qOut, sOut)
 	}
@@ -49,6 +53,9 @@ func (r *cudaResident) emitInputNormB(form program.NormForm, x, w Buffer, N int,
 // checkCUDALayerWalk decodes ops into Ly.walk and verifies that every sublayer's decoded norm forms, epsilons, (1 + w) offsets,
 // QK-norm, output mode, FFN form, PLE branch, and layer scalar match the buffers and kernel configuration uploaded for Ly.
 func (r *cudaResident) checkCUDALayerWalk(Ly *cudaLayer, ops []program.Op) error {
+	if Ly.ink != nil {
+		return r.checkInkling2Walk(Ly, ops)
+	}
 	lw, err := program.DecodeLayerWalk(ops, "CUDA")
 	if err != nil {
 		return err
@@ -71,59 +78,14 @@ func (r *cudaResident) checkCUDALayerWalk(Ly *cudaLayer, ops []program.Op) error
 		return nil
 	}
 	checkRes := func(sub string, res *program.ResidualParams, wantTwo bool) error {
-		if res.Two != wantTwo || res.Scale != 0 {
+		if res.Two != wantTwo || (res.Scale != 0 && res.Scale != 1 && sub != "attention" && sub != "MoE") {
 			return fmt.Errorf("the %s residual has Two=%v (want %v) and scale %g", sub, res.Two, wantTwo, res.Scale)
 		}
 		return nil
 	}
 	if lw.HasAttn {
-		aw := &lw.Attn
-		if err := checkNorm("attention input", &aw.InputNorm, program.SlotPreAttn); err != nil {
+		if err := r.checkCUDAAttnWalk(Ly, &lw.Attn, checkNorm, checkRes); err != nil {
 			return err
-		}
-		if (aw.InputForm == program.NormCopy) != r.postOnly {
-			return fmt.Errorf("the attention input norm is %v, and postOnly is %v", aw.InputForm, r.postOnly)
-		}
-		if aw.InputForm != program.NormCopy && Ly.preNorm == (Buffer{}) {
-			return fmt.Errorf("the attention input norm requires preNorm, which is empty")
-		}
-		if aw.Gated != Ly.qGate {
-			return fmt.Errorf("the attention step is gated %v, and the layer's qGate is %v", aw.Gated, Ly.qGate)
-		}
-		if aw.QKNorm != r.qkNorm {
-			return fmt.Errorf("the attention step has QK-norm %v, and the resident's qkNorm is %v", aw.QKNorm, r.qkNorm)
-		}
-		if aw.QKNorm {
-			if aw.QKNormParams.Whole != r.qkNormWhole {
-				return fmt.Errorf("the attention step's QK-norm is whole %v, and the resident's is %v", aw.QKNormParams.Whole, r.qkNormWhole)
-			}
-			if float32(aw.QKNormParams.Eps) != r.eps || aw.QKNormParams.AddOne != r.rmsAddOne {
-				return fmt.Errorf("the attention step's QK-norm has (%g, %v), and the resident holds (%g, %v)",
-					aw.QKNormParams.Eps, aw.QKNormParams.AddOne, r.eps, r.rmsAddOne)
-			}
-		}
-		if aw.CoreKind == program.OpAttention && aw.OutBias != Ly.hasOBias {
-			return fmt.Errorf("the attention output projection has bias %v, and the layer uploaded %v", aw.OutBias, Ly.hasOBias)
-		}
-		switch aw.OutMode {
-		case program.OutParallelScratch:
-			if !r.parallelBlock {
-				return fmt.Errorf("the attention step ends in parallel scratch on a non-parallel build")
-			}
-		case program.OutPostNormResidual:
-			if err := checkNorm("post-attention", &aw.PostNorm, program.SlotPostAttn); err != nil {
-				return err
-			}
-			if Ly.postAttnNorm == (Buffer{}) {
-				return fmt.Errorf("the post-attention norm buffer is empty")
-			}
-			if err := checkRes("attention", &aw.Residual, false); err != nil {
-				return err
-			}
-		case program.OutFusedResidual:
-			if err := checkRes("attention", &aw.Residual, false); err != nil {
-				return err
-			}
 		}
 	} else if lw.Mixer != program.MixerNone {
 		if err := checkNorm("mixer input", &lw.MixerInputNorm, program.SlotPreAttn); err != nil {
@@ -131,6 +93,14 @@ func (r *cudaResident) checkCUDALayerWalk(Ly *cudaLayer, ops []program.Op) error
 		}
 		if lw.MixerInputNorm.Form == program.NormCopy || Ly.preNorm == (Buffer{}) {
 			return fmt.Errorf("the %v mixer requires a pre-attention norm buffer", lw.Mixer)
+		}
+		if lw.MixerOutMode == program.OutPostNormResidual {
+			if err := checkNorm("post-attention", &lw.MixerPostNorm, program.SlotPostAttn); err != nil {
+				return err
+			}
+			if Ly.postAttnNorm == (Buffer{}) {
+				return fmt.Errorf("the post-attention norm buffer is empty")
+			}
 		}
 		if err := checkRes("mixer", &lw.MixerResidual, false); err != nil {
 			return err
@@ -187,8 +157,8 @@ func (r *cudaResident) checkCUDALayerWalk(Ly *cudaLayer, ops []program.Op) error
 					return err
 				}
 			case program.SublayerNonGatedFFN:
-				if fw.FFN.Form != program.FfnNonGated || fw.FFN.Act != program.ActReLU2 {
-					return fmt.Errorf("the non-gated FFN step has (%v, %v), want (non-gated, ReLU2)", fw.FFN.Form, fw.FFN.Act)
+				if fw.FFN.Form != program.FfnNonGated || (fw.FFN.Act != program.ActReLU2 && fw.FFN.Act != program.ActGeluTanh) {
+					return fmt.Errorf("the non-gated FFN step has (%v, %v), want (non-gated, ReLU2|GELU-tanh)", fw.FFN.Form, fw.FFN.Act)
 				}
 				if fw.OutMode != program.OutFusedResidual {
 					return fmt.Errorf("the non-gated FFN step's output mode is %d, want fused residual", fw.OutMode)
@@ -230,6 +200,65 @@ func (r *cudaResident) checkCUDALayerWalk(Ly *cudaLayer, ops []program.Op) error
 		if float32(lw.PLENorms.Eps) != r.eps || lw.PLENorms.AddOne != r.rmsAddOne {
 			return fmt.Errorf("the PLE step's norms have (%g, %v), and the resident holds (%g, %v)",
 				lw.PLENorms.Eps, lw.PLENorms.AddOne, r.eps, r.rmsAddOne)
+		}
+	}
+	return nil
+}
+
+func (r *cudaResident) checkCUDAAttnWalk(Ly *cudaLayer, aw *program.AttentionWalk,
+	checkNorm func(string, *program.NormParams, program.NormSlot) error,
+	checkRes func(string, *program.ResidualParams, bool) error) error {
+	if err := checkNorm("attention input", &aw.InputNorm, program.SlotPreAttn); err != nil {
+		return err
+	}
+	if (aw.InputForm == program.NormCopy) != r.postOnly {
+		return fmt.Errorf("the attention input norm is %v, and postOnly is %v", aw.InputForm, r.postOnly)
+	}
+	if aw.InputForm != program.NormCopy && Ly.preNorm == (Buffer{}) {
+		return fmt.Errorf("the attention input norm requires preNorm, which is empty")
+	}
+	if aw.Gated != Ly.qGate {
+		return fmt.Errorf("the attention step is gated %v, and the layer's qGate is %v", aw.Gated, Ly.qGate)
+	}
+	if aw.OutGate != (Ly.attnGate.N > 0) {
+		return fmt.Errorf("the attention step has output gate %v, and the layer uploaded %v", aw.OutGate, Ly.attnGate.N > 0)
+	}
+	if aw.OutGate && (!aw.OutGateParams.Sigmoid || (Ly.attnGate.N != Ly.qDim && Ly.attnGate.N != r.nH)) {
+		return fmt.Errorf("the attention step's output gate (sigmoid=%v, rows=%d) is unsupported on CUDA (want sigmoid, rows=%d or %d)", aw.OutGateParams.Sigmoid, Ly.attnGate.N, Ly.qDim, r.nH)
+	}
+	if aw.QKNorm != r.qkNorm {
+		return fmt.Errorf("the attention step has QK-norm %v, and the resident's qkNorm is %v", aw.QKNorm, r.qkNorm)
+	}
+	if aw.QKNorm {
+		if aw.QKNormParams.Whole != r.qkNormWhole {
+			return fmt.Errorf("the attention step's QK-norm is whole %v, and the resident's is %v", aw.QKNormParams.Whole, r.qkNormWhole)
+		}
+		if float32(aw.QKNormParams.Eps) != r.eps || aw.QKNormParams.AddOne != r.rmsAddOne {
+			return fmt.Errorf("the attention step's QK-norm has (%g, %v), and the resident holds (%g, %v)",
+				aw.QKNormParams.Eps, aw.QKNormParams.AddOne, r.eps, r.rmsAddOne)
+		}
+	}
+	if aw.CoreKind == program.OpAttention && aw.OutBias != Ly.hasOBias {
+		return fmt.Errorf("the attention output projection has bias %v, and the layer uploaded %v", aw.OutBias, Ly.hasOBias)
+	}
+	switch aw.OutMode {
+	case program.OutParallelScratch:
+		if !r.parallelBlock {
+			return fmt.Errorf("the attention step ends in parallel scratch on a non-parallel build")
+		}
+	case program.OutPostNormResidual:
+		if err := checkNorm("post-attention", &aw.PostNorm, program.SlotPostAttn); err != nil {
+			return err
+		}
+		if Ly.postAttnNorm == (Buffer{}) {
+			return fmt.Errorf("the post-attention norm buffer is empty")
+		}
+		if err := checkRes("attention", &aw.Residual, false); err != nil {
+			return err
+		}
+	case program.OutFusedResidual:
+		if err := checkRes("attention", &aw.Residual, false); err != nil {
+			return err
 		}
 	}
 	return nil

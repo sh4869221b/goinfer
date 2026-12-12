@@ -203,6 +203,7 @@ func New(ctx context.Context, o Options) (*Session, error) {
 		}
 		if vdir != "" {
 			if err := s.loadVision(vdir); err != nil {
+				s.Close()
 				return nil, err
 			}
 		}
@@ -210,20 +211,23 @@ func New(ctx context.Context, o Options) (*Session, error) {
 
 	kc, err := dialKen(ctx, o.KenBin, o.KenTopK)
 	if err != nil {
+		s.Close()
 		return nil, fmt.Errorf("start ken MCP server %q: %w", o.KenBin, err)
 	}
 	s.ken = kc
 	return s, nil
 }
 
-// Close shuts down the ken subprocess and releases the vision encoder (GPU
-// buffers, when a resident backend is attached).
+// Close shuts down the ken subprocess and releases the vision encoder and model resources.
 func (s *Session) Close() {
 	if s.ken != nil {
 		s.ken.close()
 	}
 	if s.venc != nil {
 		s.venc.Close()
+	}
+	if s.model != nil {
+		_ = s.model.Close()
 	}
 }
 
@@ -250,7 +254,7 @@ func (s *Session) Turn(ctx context.Context, user string, ev Events) (string, err
 	}
 
 	// Phase 2: optional retrieval, then a grounded streamed answer.
-	answerTurns := append([]msg(nil), s.history...)
+	answerTurns := slices.Clone(s.history)
 	if d.Action == "search" && d.Query != "" {
 		results, err := s.ken.search(ctx, d.Query)
 		if ev.Search != nil {
@@ -299,10 +303,12 @@ func (s *Session) loadVision(dir string) error {
 	}
 	proj, err := multimodal.LoadProjector(dir)
 	if err != nil {
+		enc.Close()
 		return fmt.Errorf("load vision projector (%s): %w", dir, err)
 	}
 	id, ok := s.tk.TokenID(multimodal.ImageSoftToken)
 	if !ok {
+		enc.Close()
 		return fmt.Errorf("vision: tokenizer has no %q token", multimodal.ImageSoftToken)
 	}
 	s.venc, s.vproj, s.vimgTok = enc, proj, id
@@ -349,7 +355,7 @@ func (s *Session) TurnImage(ctx context.Context, user string, image []byte, ev E
 	// uses multimodal.Gemma3PromptBlock, which wraps it in "\n\n" on both sides the way Gemma 3's
 	// own processor does (verified against the real transformers processing_gemma3.py).
 	block := multimodal.Gemma3ImageBlock(n)
-	turns := append([]msg(nil), s.history...)
+	turns := slices.Clone(s.history)
 	turns = append(turns, msg{"user", multimodal.Gemma3PromptBlock(n) + user})
 	segs, err := spliceImageBlock(s.buildPromptSegments(visionSystem, turns), block)
 	if err != nil {
@@ -428,7 +434,7 @@ func spliceImageBlock(segs []tokenizer.Segment, block string) ([]tokenizer.Segme
 // bug, not bad model output — we still fail soft (search with the raw user
 // text) to keep the demo resilient.
 func (s *Session) decide(ctx context.Context, user string) decision {
-	turns := append(append([]msg(nil), s.history...), msg{"user", user})
+	turns := append(slices.Clone(s.history), msg{"user", user})
 	sp := decoder.SamplingParams{Temperature: 0,
 		LogitProcessor: s.schemaMasker([]byte(decisionSchema))}
 	raw, _ := s.generate(ctx, decideSystem, turns, sp, 96, nil, nil, true)

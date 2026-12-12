@@ -35,7 +35,7 @@ func TestPlamo3RealOracle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	layers := make([]int, m.w.arch.NumLayers)
+	layers := make([]int, m.w.Arch.NumLayers)
 	for i := range layers {
 		layers[i] = i
 	}

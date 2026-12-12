@@ -5,18 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
-// Gate O2: the GLM-OCR vision tower against HF's
-// GlmOcrVisionModel (transformers 5.12.0, f32, CPU), tower-only. Pinned by
-// goinfer scripts/pin_glm_ocr_vision.py:
+// Gate O2: the GLM-OCR vision tower against the refforward GlmOcrVisionModel
+// golden (tiny: GOWORK=off go generate -run refforward ./internal/vision/; real:
+// the removed scripts/pin_glm_ocr_vision.py real, in git history), tower-only:
 //
 //	tiny  (committed): a random tower of the real structure — q/k norm, axial rotary over head_dim 64,
 //	      RMSNorm, gated MLP, biased Conv2d downsample, unbiased merger — every norm weight and bias
@@ -46,7 +46,7 @@ func readGlmGolden(t *testing.T) glmOcrGolden {
 	t.Helper()
 	raw, err := os.ReadFile("testdata/glm_ocr_vision_golden.json")
 	if err != nil {
-		t.Fatalf("read golden: %v (run goinfer scripts/pin_glm_ocr_vision.py)", err)
+		t.Fatalf("read golden: %v (run GOWORK=off go generate -run refforward ./internal/vision/)", err)
 	}
 	var g glmOcrGolden
 	if err := json.Unmarshal(raw, &g); err != nil {
@@ -233,7 +233,7 @@ func readF32(t *testing.T, path string, want int) []float32 {
 
 // TestGlmOcrVisionEncoder_realParity is the pre-registered O2 gate: per-merged-row cosine >= 0.9999 at
 // f32 against HF on a small image and a page-sized one, both fed the pixel_values HF's own
-// Glm46VImageProcessor produced (dumped by `pin_glm_ocr_vision.py real`). Assets live outside the repo
+// Glm46VImageProcessor produced (dumped by that script). Assets live outside the repo
 // (AIKIT_GLM_OCR, AIKIT_GLM_OCR_TOWER_GOLDEN override the defaults); absent -> SKIP, read -v for
 // --- PASS. Estimated wall time: small ~2 s, page ~1-3 min on the 16-core Linux box.
 func TestGlmOcrVisionEncoder_realParity(t *testing.T) {
@@ -243,7 +243,7 @@ func TestGlmOcrVisionEncoder_realParity(t *testing.T) {
 	}
 	raw, err := os.ReadFile(filepath.Join(gold, "manifest.json"))
 	if err != nil {
-		t.Skipf("no real golden at %s (run goinfer scripts/pin_glm_ocr_vision.py real): %v", gold, err)
+		t.Skipf("no real golden at %s (its generator was removed; see git history): %v", gold, err)
 	}
 	var man struct {
 		Cases []glmRealCase `json:"cases"`
@@ -322,7 +322,7 @@ func TestGlmOcrVisionEncoder_costSweep(t *testing.T) {
 			t.Fatalf("unknown point %q (want 1, 2, 4.8)", p)
 		}
 		n := g[0] * g[1] * g[2]
-		rng := rand.New(rand.NewSource(1))
+		rng := rand.New(rand.NewPCG(1, 0))
 		pv := make([]float32, n*enc.Cfg.patchDim())
 		for i := range pv {
 			pv[i] = float32(rng.NormFloat64())

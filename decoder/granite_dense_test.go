@@ -21,7 +21,7 @@ import (
 //
 // Regenerate (seeded tiny GraniteForCausalLM checkpoint + golden, both reproducible):
 //
-//	~/.venv-nemotron3/bin/python scripts/pin_granite_dense_tiny.py
+//	GOWORK=off go generate -run refforward ./decoder/
 const (
 	graniteDenseModelDir        = "../testdata/granite-dense-tiny"
 	graniteDenseForwardGolden   = "../testdata/granite_dense_forward_golden.json"
@@ -34,7 +34,7 @@ func TestGraniteDense_forwardParity(t *testing.T) {
 	}
 	raw, err := os.ReadFile(graniteDenseForwardGolden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no Granite-dense golden at %s — regenerate with scripts/pin_granite_dense_tiny.py", graniteDenseForwardGolden)
+		t.Skipf("no Granite-dense golden at %s — regenerate with go generate -run refforward ./decoder/", graniteDenseForwardGolden)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -44,28 +44,28 @@ func TestGraniteDense_forwardParity(t *testing.T) {
 		t.Fatalf("parse golden: %v", err)
 	}
 	if _, err := os.Stat(graniteDenseModelDir + "/model.safetensors"); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no Granite-dense checkpoint at %s — regenerate with scripts/pin_granite_dense_tiny.py", graniteDenseModelDir)
+		t.Skipf("no Granite-dense checkpoint at %s — restore the committed fixture (built by its pin script; refforward's docs/anchors.md names it)", graniteDenseModelDir)
 	}
 
 	m, err := Load(graniteDenseModelDir, Options{})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if m.w.arch.Name != "granite" {
-		t.Fatalf("resolved arch %q, want granite", m.w.arch.Name)
+	if m.w.Arch.Name != "granite" {
+		t.Fatalf("resolved arch %q, want granite", m.w.Arch.Name)
 	}
-	if m.w.arch.MoE != nil {
+	if m.w.Arch.MoE != nil {
 		t.Fatalf("expected no MoE (dense Granite)")
 	}
 	// The fixture's multipliers are all non-1.0 (except residual, pinned to 1.0) — a wrong or
 	// dropped derivation would show up as a resolved value equal to the "unset" default instead.
-	if got, want := m.w.arch.EmbedScale, 12.0; got != want {
+	if got, want := m.w.Arch.EmbedScale, 12.0; got != want {
 		t.Errorf("EmbedScale = %v, want %v (embedding_multiplier)", got, want)
 	}
-	if got, want := m.w.arch.AttnScale, 0.5; got != want {
+	if got, want := m.w.Arch.AttnScale, 0.5; got != want {
 		t.Errorf("AttnScale = %v, want %v (attention_multiplier)", got, want)
 	}
-	if got, want := m.w.arch.LogitScale, 6.0; got != want {
+	if got, want := m.w.Arch.LogitScale, 6.0; got != want {
 		t.Errorf("LogitScale = %v, want %v (logits_scaling)", got, want)
 	}
 

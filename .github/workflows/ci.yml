@@ -141,7 +141,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/ci_pr_covered.py --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" || echo "pr_covered=false" >> "$GITHUB_OUTPUT"
+        run: go run ./cmd/repotool ci-pr-covered --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" || echo "pr_covered=false" >> "$GITHUB_OUTPUT"
 
   # Root module: the pure-Go runtime (decoder / tokenizer / constrain / demo).
   # Resolves the published aikit from the proxy — no workspace needed.
@@ -190,6 +190,15 @@ jobs:
       - name: vet
         run: go vet -tags goinfer_testhooks ./...
 
+      # The source ratchets (function length, receiver unpacking, test-switch assignments, raw heavy-gate reads, ...): each
+      # allowlist in internal/guard/qualityscan/testdata may only shrink, so a new site fails here, on the PR.
+      - name: quality scan
+        run: go test -count=1 -tags quality_scan ./internal/guard/qualityscan/
+      # Tracker ids in exported declarations' doc comments, held per file to testdata/comment_trackers.ratchet. A file
+      # that moves takes its ids to a path the ratchet does not list, so the move fails here, on the PR.
+      - name: comment census (tree)
+        run: go run ./cmd/repotool comment-census tree
+
       # The release parity sweep builds with `-tags realckpt`, and CI never did — so a
       # realckpt-only compile error reached main and broke the sweep before it could run a
       # single gate (f49be07: two incompatible `envOr` in one package, untagged vet clean).
@@ -198,6 +207,22 @@ jobs:
       # RELEASING.md — a configuration nothing builds is a configuration that breaks silently.
       - name: vet (realckpt — the release sweep's build)
         run: go vet -tags 'realckpt goinfer_testhooks' ./...
+
+      # internal/vision/rope_simd.go is gated on goexperiment.simd; compile-check it here so a signature or API drift
+      # fails on the PR rather than silently breaking SIMD builds.
+      - name: compile internal/vision (GOEXPERIMENT=simd)
+        run: GOEXPERIMENT=simd go test -c -o /dev/null ./internal/vision
+
+      # The site's tests read the rest of the repository: a page under apps/site/different lists the files it rests on,
+      # links into the tree and names the record each of its figures comes from, and the build refuses a page whose file
+      # is gone or whose record no longer holds the figure. site.yml runs only for the paths it lists, and those cannot
+      # name every file a page cites, so a change that moves one would not run them: they run here, on every pull
+      # request and push. -v, so the log shows each test ran: the ones that read the tree skip when they cannot find it.
+      - name: site tests (the files the pages cite)
+        working-directory: apps/site
+        env:
+          GOWORK: "off"
+        run: go test -count=1 -v ./...
 
       # staticcheck (incl. the unused/U1000 check) — mirrors the go vet tag matrix
       # across the three module jobs (no-tag / gpu / cuda). Pinned like fin/ken.
@@ -210,6 +235,23 @@ jobs:
           version: "2026.2.1" # v0.8.1, built against golang.org/x/tools v0.51.0 (Go 1.27.2: see the action)
       - name: staticcheck
         run: staticcheck ./...
+      # The run above reads no tagged test file and no darwin file. These two do; cmd/lint holds the same list.
+      - name: staticcheck (tagged test files)
+        run: staticcheck -tags 'goinfer_testhooks realckpt quality_scan' ./...
+      - name: staticcheck (darwin files of the root module)
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+        run: staticcheck -tags 'goinfer_testhooks realckpt quality_scan' ./...
+
+      # -tags embed and -tags prequant bake a model into the chat binary and are otherwise built only at release. The
+      # placeholders satisfy //go:embed so the files type-check.
+      - name: vet (embed, prequant)
+        run: |
+          touch internal/app/chatapp/model.gguf internal/app/chatapp/model.giw
+          go vet -tags embed ./internal/app/chatapp
+          go vet -tags prequant ./internal/app/chatapp
+          rm internal/app/chatapp/model.gguf internal/app/chatapp/model.giw
 
       # API compatibility against the SIGNED-OFF Hard tier (docs/api-tiers.md, v1.0 gate §3).
       # It runs on THIS job because it needs the full history the citation lint already requires:
@@ -229,8 +271,8 @@ jobs:
             git fetch --no-tags https://github.com/townsendmerino/goinfer.git refs/tags/v0.13.0:refs/tags/v0.13.0
           fi
           scripts/apidiff_check.sh v0.13.0
-      - name: apidiff_check.sh's classification (the alias list's two licensed lines, and plants that stay fatal)
-        run: python3 -B scripts/test_apidiff_check.py
+      - name: repotool and CI script tests (cmd/repotool)
+        run: go test -count=1 ./cmd/repotool
 
       # The lint resolves a cross-repo citation at the version a go.mod requires today. No goinfer module
       # requires aikit/gpu since Track AX moved the device package in; cuda's own dependencies are downloaded
@@ -244,7 +286,7 @@ jobs:
       # shell has no pipefail, and a lint that could not list anything must fail this step.
       - name: populate module cache for pinned records (the aikit versions their commits required)
         run: |
-          mods=$(python3 scripts/queue_citation_lint.py --pinned-modules)
+          mods=$(go run ./cmd/repotool citation-lint --pinned-modules)
           echo "$mods"
           [ -z "$mods" ] || go mod download $mods
 
@@ -253,7 +295,7 @@ jobs:
       # code — which is the difference between the F group happening again and not. Citations whose
       # repo is not checked out here are a counted skip naming the repo, never a silent pass.
       - name: queue citation lint
-        run: python3 scripts/queue_citation_lint.py
+        run: go run ./cmd/repotool citation-lint
 
       # The book links into this repo's own source with ABSOLUTE GitHub blob URLs,
       # because docs/book/ is also published to Pages where the Jekyll build flattens
@@ -268,94 +310,10 @@ jobs:
       # Fails on a vacuous scan too — a link checker that matches nothing looks exactly
       # like one that found nothing wrong.
       - name: book link lint
-        run: python3 scripts/book_link_lint.py
+        run: go run ./cmd/repotool book-link-lint
 
-      # The night queue's runner (scripts/night.py): a job file dropped or re-added while the runner holds its pick must
-      # be skipped and logged, not crash the runner with the rest of the queue unrun. Stdlib unittest, under a second.
-      - name: night queue tests
-        run: python3 scripts/test_night.py
-
-      # The timing lock (scripts/timing_lock.py): one timed run per box, loaders shared. Its own tests, and that touched.py,
-      # gate quick and refresh_parity_hashes.sh hold it shared while they run (a timed run tried beside them is refused). About 20 s.
-      - name: timing lock tests
-        run: cd scripts && python3 test_timing_lock.py && python3 test_day_loaders.py
-
-      # bench_peer.py's sampled configs must send temperature, top_p and top_k to every arm: an omitted field takes that
-      # engine's default (for goinfer, the model's recommended value), which applies to one arm only. Stdlib, milliseconds.
-      - name: bench_peer sampling payloads
-        run: python3 -B scripts/test_bench_peer_sampling.py
-
-      # scripts/void_rule.py is the one definition of the heavy-load void (a cell starts only with available memory at least its fit
-      # need and the load at most half the cores; swap growth voids it); bench_peer.py and night.py call it. Stdlib, milliseconds.
-      - name: heavy-load void rule
-        run: python3 -B scripts/test_void_rule.py
-
-      # bench_peer.py voids a cell whose start finds the box under heavy load (load above half the cores, or available memory under
-      # the fit need), lists it and re-runs it in place, never averaging it in. Stdlib, milliseconds.
-      - name: bench_peer heavy-load void
-        run: python3 -B scripts/test_bench_peer_heavy.py
-
-      # bench_peer.py refuses a plan it cannot run before any server starts (no phase, a missing prompt, phase B's backend, no
-      # free-memory reading), and SIGTERM runs the cell's teardown before the timing lock is released. Stdlib, milliseconds.
-      - name: bench_peer plan refusals and teardown
-        run: python3 -B scripts/test_bench_peer_phases.py
-
-      # bench_peer.py's archive check covers the checkpoints the run selects: a selected one on the archive refuses, and a table entry
-      # the run does not load cannot block it. Stdlib, milliseconds.
-      - name: bench_peer archive check
-        run: python3 -B scripts/test_bench_peer_benchdisk.py
-
-      # touched.py runs each source-scan test when a file it reads changes (scripts/touched_scans.py), and the table must name
-      # every test that reads Go source: a scanner missing from it is the day loop going green on a change CI then fails.
-      - name: touched.py scan selection
-        run: python3 -B scripts/test_touched.py
-      - name: task_docs.py unstub
-        run: python3 -B scripts/test_task_docs.py
-      - name: queue and task-doc readers (notes checkout or docs/)
-        run: python3 -B scripts/test_notes_readers.py
-      - name: CHANGELOG fragments (scripts/changelog.py)
-        run: python3 -B scripts/test_changelog.py && python3 -B scripts/changelog.py render > /dev/null
-
-      # The night job cuda-device-suite judges `go test -json` of the CUDA module run with a device: a failed test, a failed package and a
-      # skip that says "no device" are red, whatever go test's exit status. Fed fake streams, with a plant that treats skips as passes.
-      # Stdlib, under a second.
-      - name: cuda-device-suite verdict
-        run: python3 -B scripts/test_cuda_device_suite.py
-
-      # The same job turns its verdict into a GitHub issue (red opens one or comments on the open one, green closes it) and an 18:00 systemd timer queues it each
-      # evening unless it is already queued. Both are fed a fake gh and a fake night.py, with a plant that reads every verdict as green. Stdlib, under a second.
-      - name: cuda-device-suite issue and queue
-        run: |
-          python3 -B scripts/test_cuda_device_suite_issue.py
-          python3 -B scripts/test_cuda_device_suite_queue.py
-          python3 -B scripts/test_gate_gpu_weekly_queue.py
-          python3 -B scripts/test_device_suite_heartbeat.py
-          python3 -B scripts/test_ci_test_summary.py
-          python3 -B scripts/test_ci_skip_count.py
-          python3 -B scripts/test_metal_device_suite.py
-
-      # The Mac memory instrument (mem_darwin.py): its parsers on real macOS output, and whole cells against a fake serve and a fake
-      # machine (200 then 503, a hang, a server that never comes up, the start rule). Stdlib, about 10 s, any OS.
-      - name: Mac memory instrument
-        run: python3 -B scripts/test_mem_darwin.py
-
-      # ci_docs_only.sh's rule 2 matches a read by the file's full path, not its basename: a docs commit adding a
-      # docs/**/README.md or run.py is docs-only, while the root README.md and a docs file a test reads are code. Each case
-      # is a real commit in a scratch worktree. Stdlib, seconds.
-      - name: docs-only classifier
-        run: python3 -B scripts/test_ci_docs_only.py
-      # ci_pr_covered.py's decision (match, mismatch, failed or unfinished PR run, no PR, squash, missing artifact, API
-      # error) on fake git and API answers. Stdlib, milliseconds.
-      - name: pr_covered decision
-        run: python3 -B scripts/test_ci_pr_covered.py
-      # ci_flakes.py's parsing (go test -json, job logs) and per-failure records, on a small fixture. Stdlib, milliseconds.
-      - name: ci-flakes parsing
-        run: python3 -B scripts/test_ci_flakes.py
-
-      # The pre-push hook's range checks (scripts/pre_push_range.sh): gofmt over the pushed .go files, and product code
-      # pushed straight to main refused unless the tip is a release. Real commits in a scratch worktree. Stdlib, seconds.
-      - name: pre-push range checks
-        run: python3 -B scripts/test_pre_push.py
+      - name: CHANGELOG fragments (cmd/repotool changelog)
+        run: go run ./cmd/repotool changelog render > /dev/null
 
       # C3's zero-match guard: the `changes` gate decides "docs-only" partly by detecting which
       # docs/ files Go tests READ (scripts/ci_docs_only.sh). If that detection ever stops seeing
@@ -469,8 +427,8 @@ jobs:
       - name: test summary
         if: always() && steps.test.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test.json | head -300
             exit 1
           }
@@ -495,8 +453,8 @@ jobs:
       - name: test summary (decoder census)
         if: always() && steps.census.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test-census.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test-census.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test-census.json | head -300
             exit 1
           }
@@ -543,8 +501,8 @@ jobs:
       - name: test summary
         if: always() && steps.test.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test.json | head -300
             exit 1
           }
@@ -604,8 +562,8 @@ jobs:
       - name: test summary
         if: always() && steps.test.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test.json | head -300
             exit 1
           }
@@ -617,8 +575,8 @@ jobs:
       - name: test summary (sampling tail)
         if: always() && steps.sampling_tail.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test-tail.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test-tail.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test-tail.json | head -300
             exit 1
           }
@@ -660,8 +618,8 @@ jobs:
       - name: test summary
         if: always() && steps.test.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test.json | head -300
             exit 1
           }
@@ -686,8 +644,8 @@ jobs:
       - name: test summary (decoder census)
         if: always() && steps.census.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test-census.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test-census.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test-census.json | head -300
             exit 1
           }
@@ -722,8 +680,8 @@ jobs:
       - name: test summary
         if: always() && steps.test.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test.json | head -300
             exit 1
           }
@@ -765,8 +723,8 @@ jobs:
       - name: test summary
         if: always() && steps.test.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test.json | head -300
             exit 1
           }
@@ -841,6 +799,13 @@ jobs:
       - name: build -tags gpu (wired serve + demo entrypoints)
         run: go build -tags 'gpu goinfer_testhooks' ./backend/webgpu/cmd/serve ./backend/webgpu/cmd/chat
 
+      # Compile the remaining -tags gpu files outside ./backend/webgpu: demo/agent/cmd/agent-web/gpu.go (wired WebGPU
+      # vision tower) and decoder/granite_resident_test.go.
+      - name: build -tags gpu (agent-web and decoder gpu tests)
+        run: |
+          go build -o /dev/null -tags gpu ./demo/agent/cmd/agent-web
+          go test -c -o /dev/null -tags 'gpu goinfer_testhooks' ./decoder
+
       - name: vet -tags gpu
         run: go vet -tags 'gpu goinfer_testhooks' ./backend/webgpu/...
 
@@ -855,7 +820,7 @@ jobs:
         with:
           version: "2026.2.1" # v0.8.1, built against golang.org/x/tools v0.51.0 (Go 1.27.2: see the action)
       - name: staticcheck -tags gpu
-        run: staticcheck -tags 'gpu goinfer_testhooks' ./backend/webgpu/...
+        run: staticcheck -tags 'gpu goinfer_testhooks realckpt' ./backend/webgpu/...
       - name: staticcheck demo/agent
         run: staticcheck ./demo/agent/...
 
@@ -914,10 +879,17 @@ jobs:
           cache-dependency-path: apps/sdktest/go.sum
 
       - name: workspace (resolve unpublished goinfer locally)
-        run: go work init . ./apps/sdktest
+        run: go work init . ./apps/sdktest ./apps/site
 
       - name: vet
         run: go vet ./apps/sdktest/...
+
+      # apps/sdktest and the website generator (apps/site) are linted nowhere else.
+      - uses: ./.github/actions/staticcheck
+        with:
+          version: "2026.2.1" # v0.8.1, built against golang.org/x/tools v0.51.0 (Go 1.27.2: see the action)
+      - name: staticcheck apps
+        run: staticcheck ./apps/sdktest/... ./apps/site/...
 
       - name: test
         run: go test -v ./apps/sdktest/...
@@ -972,7 +944,7 @@ jobs:
         with:
           version: "2026.2.1" # v0.8.1, built against golang.org/x/tools v0.51.0 (Go 1.27.2: see the action)
       - name: staticcheck -tags cuda
-        run: staticcheck -tags 'cuda goinfer_testhooks' ./backend/cuda/...
+        run: staticcheck -tags 'cuda goinfer_testhooks realckpt' ./backend/cuda/...
 
       # The two cuda && realckpt test files (audio_encoder_real_test.go, lora_cost_measure_test.go) are built by no other step: vet compiles them.
       - name: vet -tags cuda realckpt
@@ -1077,8 +1049,8 @@ jobs:
         shell: bash
         run: |
           bash scripts/ci_skip_count.sh test.json
-          # -json hides go test's plain output: print what a red lane needs (failure lines, panics, build output)
-          grep -E '"Action":"(output|build-output)".*(--- FAIL|FAIL|panic|fatal error|_test.go:[0-9]+|\.go:[0-9]+:[0-9]+:)' test.json | head -300 || true
+          # -json hides go test's plain output: print what a red lane needs, the failed tests' names first
+          bash scripts/ci_fail_summary.sh test.json
       # MM10: when anything above is red, take this host class's decision census golden as the job's artifact, so a class can be
       # taken from CI instead of from a person's machine. The file is rewritten only in this runner's checkout and only the changed
       # one is uploaded; nothing is committed. Download it into testdata/census/ and review the diff.
@@ -1087,7 +1059,10 @@ jobs:
         run: |
           go test ./decoder/ -timeout 30m -tags goinfer_testhooks -run '^TestDecisionCensus$' -census.update || true
           mkdir -p census-out
-          git ls-files --modified --others --exclude-standard -- testdata/census | xargs -r -I{} cp {} census-out/
+          while IFS= read -r f; do
+            mkdir -p "census-out/$(dirname "$f")"
+            cp "$f" "census-out/$f"
+          done < <(git ls-files --modified --others --exclude-standard -- testdata/census)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
@@ -1129,6 +1104,26 @@ jobs:
         run: |
           Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | Format-List
           go version; go env GOARCH
+      # A diagnostic for issue 1078 (this lane's intermittent crash after a recovered nil dereference, seen only on two
+      # Xeon models). It prints, to read beside the CPU above: the processor state Windows saves in a thread context
+      # (the enabled XSTATE mask and the full context's size), then how deep a recovered nil dereference writes into
+      # its goroutine's stack, after the instrument's own check (internal/diag/winfault). It runs before the test step
+      # so a red job has a reading too, and it cannot fail the job. Remove it with that package once the issue is closed.
+      - name: fault frame probe (issue 1078)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          try {
+            $def = '[DllImport("kernel32.dll")] public static extern ulong GetEnabledXStateFeatures(); [DllImport("kernel32.dll", SetLastError=true)] public static extern bool InitializeContext(IntPtr buffer, uint flags, out IntPtr context, ref uint length);'
+            $k = Add-Type -Namespace WinFault -Name XState -PassThru -MemberDefinition $def
+            $len = [uint32]0; $ctx = [IntPtr]::Zero
+            # CONTEXT_ALL | CONTEXT_XSTATE for amd64; with no buffer the call fails and reports the size it needs
+            [void]$k::InitializeContext([IntPtr]::Zero, 0x0010005F, [ref]$ctx, [ref]$len)
+            "xstate: enabled=0x{0:X} context_bytes={1}" -f $k::GetEnabledXStateFeatures(), $len
+          } catch { "xstate: probe failed: $_" }
+          go test -count=1 -v ./internal/diag/winfault/ -args -probe
+          "fault frame probe: go test exit code $LASTEXITCODE"
+          exit 0
       - name: build
         run: go build ./...
       - name: test
@@ -1142,8 +1137,8 @@ jobs:
         shell: bash
         run: |
           bash scripts/ci_skip_count.sh test.json
-          # -json hides go test's plain output: print what a red lane needs (failure lines, panics, build output)
-          grep -E '"Action":"(output|build-output)".*(--- FAIL|FAIL|panic|fatal error|_test.go:[0-9]+|\.go:[0-9]+:[0-9]+:)' test.json | head -300 || true
+          # -json hides go test's plain output: print what a red lane needs, the failed tests' names first
+          bash scripts/ci_fail_summary.sh test.json
       - name: save the build and test cache (pushes to main only)
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -1152,7 +1147,7 @@ jobs:
             ~\AppData\Local\go-build
             ~\go\pkg\mod
           key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-      # The grep above cuts at 300 lines, before a runtime fatal error on a crashed serveapp binary: keep the whole stream (issue 1078).
+      # The summary above keeps a bounded part of each failure: keep the whole stream too (issue 1078).
       - name: keep test.json of a red run
         if: failure()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
@@ -1206,9 +1201,9 @@ jobs:
         shell: bash
         run: |
           bash scripts/ci_skip_count.sh test.json
-          # -json hides go test's plain output: print what a red lane needs (failure lines, panics, build output)
-          grep -E '"Action":"(output|build-output)".*(--- FAIL|FAIL|panic|fatal error|_test.go:[0-9]+|\.go:[0-9]+:[0-9]+:)' test.json | head -300 || true
-      # The grep above cuts at 300 lines, before a runtime fatal error on a crashed serveapp binary: keep the whole stream (issue 1078).
+          # -json hides go test's plain output: print what a red lane needs, the failed tests' names first
+          bash scripts/ci_fail_summary.sh test.json
+      # The summary above keeps a bounded part of each failure: keep the whole stream too (issue 1078).
       - name: keep test.json of a red run
         if: failure()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
@@ -1263,8 +1258,8 @@ jobs:
         shell: bash
         run: |
           bash scripts/ci_skip_count.sh test.json
-          # -json hides go test's plain output: print what a red lane needs (failure lines, panics, build output)
-          grep -E '"Action":"(output|build-output)".*(--- FAIL|FAIL|panic|fatal error|_test.go:[0-9]+|\.go:[0-9]+:[0-9]+:)' test.json | head -300 || true
+          # -json hides go test's plain output: print what a red lane needs, the failed tests' names first
+          bash scripts/ci_fail_summary.sh test.json
       # MM10: when anything above is red, take this host class's decision census golden as the job's artifact, so a class can be
       # taken from CI instead of from a person's machine. The file is rewritten only in this runner's checkout and only the changed
       # one is uploaded; nothing is committed. Download it into testdata/census/ and review the diff.
@@ -1273,7 +1268,10 @@ jobs:
         run: |
           go test ./decoder/ -timeout 30m -tags goinfer_testhooks -run '^TestDecisionCensus$' -census.update || true
           mkdir -p census-out
-          git ls-files --modified --others --exclude-standard -- testdata/census | xargs -r -I{} cp {} census-out/
+          while IFS= read -r f; do
+            mkdir -p "census-out/$(dirname "$f")"
+            cp "$f" "census-out/$f"
+          done < <(git ls-files --modified --others --exclude-standard -- testdata/census)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
@@ -1310,12 +1308,16 @@ jobs:
           set -o pipefail
           AIKIT_EXPECT_FORCED=noavx512 go test -v -timeout 45m -tags 'goinfer_testhooks aikit_noavx512' -run 'Parity|Forward|ForcedFallbacks' ./decoder/ 2>&1 | tee forced-noavx512.log | grep -E '^(--- |ok|FAIL|PASS)'
           grep -q -- '--- PASS: TestForcedFallbacks_expected' forced-noavx512.log || { echo "::error::noavx512: TestForcedFallbacks_expected did not pass (a skip is not a pass)"; exit 1; }
-      - name: "noavx2: test (aikit_noavx2), and the expectation test passed"
+      - name: "noavx2: test (aikit_noavx2), and the expectation test and the kernel census passed"
         if: ${{ !cancelled() }}
         run: |
           set -o pipefail
           AIKIT_EXPECT_FORCED=noavx2 go test -v -timeout 45m -tags 'goinfer_testhooks aikit_noavx2' -run 'Parity|Forward|ForcedFallbacks' ./decoder/ 2>&1 | tee forced-noavx2.log | grep -E '^(--- |ok|FAIL|PASS)'
           grep -q -- '--- PASS: TestForcedFallbacks_expected' forced-noavx2.log || { echo "::error::noavx2: TestForcedFallbacks_expected did not pass (a skip is not a pass)"; exit 1; }
+          # The kernel census (a fingerprint for every aikit kernel goinfer runs) skips a CPU configuration it was not validated on, which any AVX-512 VNNI runner is.
+          # Under this tag every amd64 runner with AVX2 reads amd64[f16c,popcnt] forced=noavx2, a validated one. It covers each dispatch guard's fallback side only.
+          go test -v -count=1 -timeout 10m -tags aikit_noavx2 -run '^TestCompute_reachesCensus$' ./internal/diag/kernelprint/ 2>&1 | tee forced-noavx2-census.log | grep -E '^(--- |ok|FAIL|PASS)|configuration|unreached|stale exclusion|VOID'
+          grep -q -- '--- PASS: TestCompute_reachesCensus' forced-noavx2-census.log || { echo "::error::noavx2: TestCompute_reachesCensus did not pass (a skip is not a pass)"; exit 1; }
       - name: "nopopcnt: test (aikit_nopopcnt), and the expectation test passed"
         if: ${{ !cancelled() }}
         run: |
@@ -1435,6 +1437,15 @@ jobs:
       - name: vet (metal module, testhooks-tagged — compiles the 59 device-test files)
         if: ${{ !cancelled() }}
         run: go vet -tags goinfer_testhooks ./backend/metal/...
+
+      # The tagged device-test files and the metal packages, which the Linux staticcheck steps never analyse. Metal is
+      # cgo-free, so this runs on the runner's own darwin/arm64.
+      - uses: ./.github/actions/staticcheck
+        with:
+          version: "2026.2.1" # v0.8.1, built against golang.org/x/tools v0.51.0 (Go 1.27.2: see the action)
+      - name: staticcheck -tags goinfer_testhooks (metal module)
+        if: ${{ !cancelled() }}
+        run: staticcheck -tags 'goinfer_testhooks realckpt' ./backend/metal/...
 
       # DEVICE TESTS CANNOT RUN HERE. The macos-latest runner's paravirtual Metal/objc layer
       # SIGSEGVs inside purego's objc_msgSend the moment a test touches the device (measured: a

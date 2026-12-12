@@ -1,11 +1,11 @@
 package decoder
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -203,7 +203,7 @@ func (f *mc3Fake) ForwardTopK(emb []float32, pos, k int, temperature float64, wa
 	for i := range idx {
 		idx[i] = i
 	}
-	sort.SliceStable(idx, func(a, b int) bool { return lg[idx[a]] > lg[idx[b]] })
+	slices.SortStableFunc(idx, func(a, b int) int { return cmp.Compare(lg[b], lg[a]) })
 	k = min(k, len(lg))
 	if f.topKCap > 0 {
 		k = min(k, f.topKCap)
@@ -222,7 +222,7 @@ func (f *mc3Fake) ForwardTopK(emb []float32, pos, k int, temperature float64, wa
 		if f.writes != mine {
 			return nil, fmt.Errorf("mc3Fake: a TopKRow's Full read the logits buffer after %d later write(s): another generation's row", f.writes-mine)
 		}
-		return append([]float32(nil), f.last...), nil
+		return slices.Clone(f.last), nil
 	}
 	return row, nil
 }
@@ -283,7 +283,7 @@ type mc3Turn struct {
 
 // mc3Conversation plays conversation c for `turns` turns and returns every turn's ids and PrefillReused.
 func mc3Conversation(t *testing.T, m *Model, c, turns, maxTok int) []mc3Turn {
-	vocab := m.w.arch.VocabSize
+	vocab := m.w.Arch.VocabSize
 	prompt := []int{1, 2, 3, (c*17 + 5) % vocab, (c*29 + 9) % vocab, (c*31 + 3) % vocab}
 	var out []mc3Turn
 	for tn := range turns {
@@ -323,11 +323,9 @@ func TestMC3_concurrentGenerationsMatchAlone(t *testing.T) {
 	concurrent := make([][]mc3Turn, nConv)
 	var wg sync.WaitGroup
 	for c := range nConv {
-		wg.Add(1)
-		go func(c int) {
-			defer wg.Done()
+		wg.Go(func() {
 			concurrent[c] = mc3Conversation(t, m, c, turns, maxTok)
-		}(c)
+		})
 	}
 	wg.Wait()
 	for c := range nConv {
@@ -372,17 +370,17 @@ func TestMC3_aloneRunsProductionPath(t *testing.T) {
 func TestMC3_exclusiveClaimWaitsForNoHolder(t *testing.T) {
 	m, _ := loadWithMC3Fake(t, 2)
 	m.EnableResidentConcurrency(2)
-	if !m.batcher.claim(&m.resBusy) {
+	if !m.batcher.Claim(&m.resBusy) {
 		t.Fatal("first MC3 claim failed")
 	}
 	if m.tryClaimResident() {
 		t.Fatal("the exclusive claim succeeded while an MC3 generation held a place")
 	}
-	m.batcher.release()
+	m.batcher.Release()
 	if !m.tryClaimResident() {
 		t.Fatal("the exclusive claim failed with no MC3 place held")
 	}
-	if m.batcher.claim(&m.resBusy) {
+	if m.batcher.Claim(&m.resBusy) {
 		t.Fatal("an MC3 claim succeeded while the exclusive claim was held")
 	}
 	atomic.StoreInt32(&m.resBusy, 0)
@@ -398,14 +396,12 @@ func TestMC3_stepErrorFailsTheGeneration(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make([]error, 4)
 	for c := range 4 {
-		wg.Add(1)
-		go func(c int) {
-			defer wg.Done()
+		wg.Go(func() {
 			ch, gen := m.Generate(context.Background(), []int{1, 2, 3, 4 + c}, 64, SamplingParams{})
 			for range ch {
 			}
 			errs[c] = gen.Err()
-		}(c)
+		})
 	}
 	wg.Wait()
 	failed := 0
@@ -430,9 +426,7 @@ func TestMC3_concurrentGenerationsFillSteps(t *testing.T) {
 	m.EnableResidentConcurrency(4)
 	var wg sync.WaitGroup
 	for c := range 4 {
-		wg.Add(1)
-		go func(c int) {
-			defer wg.Done()
+		wg.Go(func() {
 			if c == 3 {
 				// A late joiner: its prefill runs while the other three are decoding, and its first token arrives
 				// just as the resident comes free — the case that phase-locked on Metal.
@@ -444,7 +438,7 @@ func TestMC3_concurrentGenerationsFillSteps(t *testing.T) {
 			if err := gen.Err(); err != nil {
 				t.Errorf("conversation %d: %v", c, err)
 			}
-		}(c)
+		})
 	}
 	wg.Wait()
 	st := m.ResidentBatchStats()
@@ -490,8 +484,7 @@ func TestMC3_sampledConcurrentMatchesAlone(t *testing.T) {
 	together := make([][]int, nConv)
 	var wg sync.WaitGroup
 	for c := range nConv {
-		wg.Add(1)
-		go func(c int) { defer wg.Done(); together[c] = run(m, c) }(c)
+		wg.Go(func() { together[c] = run(m, c) })
 	}
 	wg.Wait()
 	for c := range nConv {
@@ -511,7 +504,7 @@ func TestMC3_sampledConcurrentMatchesAlone(t *testing.T) {
 // prompt is prefilled in one pass.
 func TestMC3_longPrefillChunksWhileOthersDecode(t *testing.T) {
 	vocabPrompt := func(m *Model, n, salt int) []int {
-		v := m.w.arch.VocabSize
+		v := m.w.Arch.VocabSize
 		p := make([]int, n)
 		for i := range p {
 			p[i] = (i*7 + salt) % v
@@ -540,14 +533,12 @@ func TestMC3_longPrefillChunksWhileOthersDecode(t *testing.T) {
 	m.EnableResidentConcurrency(4)
 	var got0, got1, gotNew []int
 	var wg sync.WaitGroup
-	wg.Add(3)
-	go func() { defer wg.Done(); got0 = gen(m, d0, 60) }()
-	go func() { defer wg.Done(); got1 = gen(m, d1, 60) }()
-	go func() {
-		defer wg.Done()
+	wg.Go(func() { got0 = gen(m, d0, 60) })
+	wg.Go(func() { got1 = gen(m, d1, 60) })
+	wg.Go(func() {
 		time.Sleep(40 * time.Millisecond) // the two are decoding by now
 		gotNew = gen(m, vocabPrompt(m, 1200, 3), 4)
-	}()
+	})
 	wg.Wait()
 	for _, c := range []struct {
 		name      string
@@ -595,26 +586,23 @@ func TestMC3_prefillChunkOffByDefault(t *testing.T) {
 	m, rf := loadWithMC3Fake(t, 4)
 	rf.delay = 3 * time.Millisecond
 	m.EnableResidentConcurrency(4)
-	v := m.w.arch.VocabSize
+	v := m.w.Arch.VocabSize
 	long := make([]int, 1200)
 	for i := range long {
 		long[i] = (i*7 + 3) % v
 	}
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		ch, _ := m.Generate(context.Background(), []int{1, 2, 3, 40}, 60, SamplingParams{})
 		for range ch {
 		}
-	}()
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		time.Sleep(40 * time.Millisecond)
 		ch, _ := m.Generate(context.Background(), long, 4, SamplingParams{})
 		for range ch {
 		}
-	}()
+	})
 	wg.Wait()
 	if n := strings.Count(string(rf.events), "P"); n != 1 {
 		t.Errorf("the 1200-token prompt went in %d prefill calls with chunking unset, want 1", n)
@@ -674,8 +662,7 @@ func TestMC3_topPConcurrentMatchesAlone(t *testing.T) {
 			together := make([][]int, nConv)
 			var wg sync.WaitGroup
 			for c := range nConv {
-				wg.Add(1)
-				go func(c int) { defer wg.Done(); together[c], _ = run(m, c) }(c)
+				wg.Go(func() { together[c], _ = run(m, c) })
 			}
 			wg.Wait()
 			for c := range nConv {
@@ -704,11 +691,9 @@ func TestMC3_batchGreedyDrawAsksForTheID(t *testing.T) {
 	concurrent := make([][]mc3Turn, nConv)
 	var wg sync.WaitGroup
 	for c := range nConv {
-		wg.Add(1)
-		go func(c int) {
-			defer wg.Done()
+		wg.Go(func() {
 			concurrent[c] = mc3Conversation(t, m, c, turns, maxTok)
-		}(c)
+		})
 	}
 	wg.Wait()
 	for c := range nConv {
@@ -729,4 +714,181 @@ func TestMC3_batchGreedyDrawAsksForTheID(t *testing.T) {
 		t.Fatalf("%d batched rows, %d of them Greedy draws and %d sampled draws: every row should be a Greedy draw", rf.stepSeqs, rf.greedyDraws, rf.stepDraws)
 	}
 	t.Logf("batched steps %d, Greedy draws %d", rf.steps, rf.greedyDraws)
+}
+
+// argmaxMC3 is an mc3Fake that also answers the argmax-only verify (SeedArgmaxAvailable, LastNArgmaxAvailable), as a CUDA
+// resident does, and counts those calls.
+type argmaxMC3 struct {
+	*mc3Fake
+	argmaxCalls atomic.Int32
+}
+
+func (f *argmaxMC3) ResidentSubsystems() ResidentSubsystems { return selfSubsystems(f) }
+func (f *argmaxMC3) SeedArgmaxAvailable() bool              { return true }
+func (f *argmaxMC3) LastNArgmaxAvailable() bool             { return true }
+func (f *argmaxMC3) PrefillSeedArgmax(embs [][]float32, pos int) (int, error) {
+	ids, err := f.PrefillLastNArgmax(embs, pos)
+	if err != nil {
+		return 0, err
+	}
+	return ids[len(ids)-1], nil
+}
+func (f *argmaxMC3) PrefillLastNArgmax(embs [][]float32, pos int) ([]int, error) {
+	f.argmaxCalls.Add(1)
+	rows, err := f.mc3Fake.ForwardN(embs, pos)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int, len(rows))
+	for i, r := range rows {
+		ids[i] = sampling.Argmax(r)
+	}
+	return ids, nil
+}
+
+type argmaxMC3Backend struct {
+	Backend
+	rf    *argmaxMC3
+	slots int
+}
+
+func (b *argmaxMC3Backend) BuildResident(m *Model) (ResidentForward, bool, error) {
+	_, _, _, _, _, _, vocab := m.Dims()
+	b.rf = &argmaxMC3{mc3Fake: newMC3Fake(vocab, b.slots)}
+	return b.rf, true, nil
+}
+func (b *argmaxMC3Backend) Close() error { return nil }
+
+var argmaxMC3Backends atomic.Int32
+
+// TestMC3_adaptiveSpecFallbackVerifiesOnTheCPU: an adaptive n-gram speculative generation that cannot claim the resident
+// (another holder has it) runs on the CPU. It must then verify on its CPU cache too, never on the resident it did not claim:
+// the argmax-only verify there reads and writes whatever slot is bound, which holds another request's sequence.
+func TestMC3_adaptiveSpecFallbackVerifiesOnTheCPU(t *testing.T) {
+	prompt := []int{1, 2, 3, 4, 5, 6}
+	const maxTok = 16
+
+	ref, err := Load(tinyFixture(t), Options{})
+	if err != nil {
+		t.Fatalf("Load on the CPU: %v", err)
+	}
+	t.Cleanup(func() { _ = ref.Close() })
+	want := specAdaptiveTurn(t, ref, prompt, maxTok).ids
+
+	be := &argmaxMC3Backend{slots: 2}
+	name := fmt.Sprintf("fake-argmax-mc3-%d", argmaxMC3Backends.Add(1))
+	RegisterBackend(name, func() (Backend, error) {
+		cpu, err := NewBackend("cpu")
+		if err != nil {
+			return nil, err
+		}
+		be.Backend = cpu
+		return be, nil
+	})
+	m, err := Load(tinyFixture(t), Options{Backend: name})
+	if err != nil {
+		t.Fatalf("Load with the fake: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	if !m.ResidentActive() {
+		t.Skip("fixture is not resident-eligible")
+	}
+	if got := m.EnableResidentConcurrency(2); got != 2 {
+		t.Fatalf("EnableResidentConcurrency(2) = %d", got)
+	}
+	m.SetSpecAdaptive(true)
+	atomic.StoreInt32(&m.resBusy, 1) // another generation holds the resident exclusively
+	got := specAdaptiveTurn(t, m, prompt, maxTok).ids
+	atomic.StoreInt32(&m.resBusy, 0)
+
+	if n := be.rf.argmaxCalls.Load(); n != 0 {
+		t.Errorf("the generation fell back to the CPU but verified %d times on the resident it never claimed", n)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("fallback ids %v, want the CPU path's %v", got, want)
+	}
+}
+
+// sharedBufMC3 is an mc3Fake whose Forward and PrefillLast return the resident's one host logits buffer, rewritten by every
+// call, as CUDA's do.
+type sharedBufMC3 struct {
+	*mc3Fake
+	buf []float32
+}
+
+func (f *sharedBufMC3) ResidentSubsystems() ResidentSubsystems { return selfSubsystems(f) }
+func (f *sharedBufMC3) Forward(emb []float32, pos int) ([]float32, error) {
+	l, err := f.mc3Fake.Forward(emb, pos)
+	if err != nil {
+		return nil, err
+	}
+	f.buf = append(f.buf[:0], l...)
+	return f.buf, nil
+}
+func (f *sharedBufMC3) PrefillLast(ctx context.Context, embs [][]float32, pos int) ([]float32, error) {
+	l, err := f.mc3Fake.PrefillLast(ctx, embs, pos)
+	if err != nil {
+		return nil, err
+	}
+	f.buf = append(f.buf[:0], l...)
+	return f.buf, nil
+}
+
+type sharedBufMC3Backend struct {
+	Backend
+	rf    *sharedBufMC3
+	slots int
+}
+
+func (b *sharedBufMC3Backend) BuildResident(m *Model) (ResidentForward, bool, error) {
+	_, _, _, _, _, _, vocab := m.Dims()
+	b.rf = &sharedBufMC3{mc3Fake: newMC3Fake(vocab, b.slots)}
+	b.rf.lo = 3 // a run of two tokens is served solo, one Forward after the other, by one goroutine
+	return b.rf, true, nil
+}
+func (b *sharedBufMC3Backend) Close() error { return nil }
+
+// TestMC3_adaptiveSpecCopiesSoloLogits: a yielded adaptive round's token served solo reads the logits after its run
+// moves on, and a resident's Forward returns its one host buffer, which the next solo token of the same run rewrites (a run
+// under the batch floor serves its tokens one Forward after another). The generation must read its own row, so a
+// conversation beside a neighbour emits exactly what it emits alone.
+func TestMC3_adaptiveSpecCopiesSoloLogits(t *testing.T) {
+	const slots, turns, maxTok = 2, 3, 40
+	load := func(i int) *Model {
+		be := &sharedBufMC3Backend{slots: slots}
+		name := fmt.Sprintf("fake-sharedbuf-mc3-%d-%d", argmaxMC3Backends.Add(1), i)
+		RegisterBackend(name, func() (Backend, error) {
+			cpu, err := NewBackend("cpu")
+			if err != nil {
+				return nil, err
+			}
+			be.Backend = cpu
+			return be, nil
+		})
+		m, err := Load(tinyFixture(t), Options{Backend: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+		if !m.ResidentActive() {
+			t.Skip("not resident")
+		}
+		return m
+	}
+	alone := specAdaptiveConversation(t, load(1), 0, turns, maxTok)
+	m := load(2)
+	if got := m.EnableResidentConcurrency(slots); got != slots {
+		t.Fatalf("EnableResidentConcurrency(%d) = %d", slots, got)
+	}
+	m.SetSpecAdaptive(true)
+	var wg sync.WaitGroup
+	var got []mc3Turn
+	wg.Go(func() { got = specAdaptiveConversation(t, m, 0, turns, maxTok) })
+	wg.Go(func() { mc3Conversation(t, m, 1, turns, maxTok) })
+	wg.Wait()
+	for tn := range alone {
+		if !slices.Equal(alone[tn].ids, got[tn].ids) {
+			t.Errorf("turn %d: adaptive with a neighbour %v, alone %v", tn, got[tn].ids, alone[tn].ids)
+		}
+	}
 }

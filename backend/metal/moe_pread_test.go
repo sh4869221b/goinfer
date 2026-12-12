@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/townsendmerino/goinfer/decoder"
@@ -28,7 +29,7 @@ import (
 func TestMoEPagingPread_matchesByteCopy(t *testing.T) {
 	const ckpt = "../../decoder/testdata/qwen3_5_moe-tiny"
 	if _, err := os.Stat(ckpt + "/model.safetensors"); err != nil {
-		t.Skipf("no qwen3_5_moe fixture at %s (run scripts/pin_qwen3_5_forward.py --moe): %v", ckpt, err)
+		t.Fatalf("no qwen3_5_moe fixture at %s: restore the committed fixture (refforward's docs/anchors.md names its pin script): %v", ckpt, err)
 	}
 	giw := filepath.Join(t.TempDir(), "qwen3_5_moe-tiny.giw")
 	if err := prequant.Transcode(context.Background(), ckpt, giw, "int4", false, decoder.GIWTargetNone); err != nil {
@@ -65,7 +66,7 @@ func TestMoEPagingPread_matchesByteCopy(t *testing.T) {
 			if err != nil {
 				t.Fatalf("forward[%d] (slots=%q pread=%q): %v", i, slotsEnv, preadEnv, err)
 			}
-			out[i] = append([]float32(nil), lr...)
+			out[i] = slices.Clone(lr)
 		}
 		preads, scalePreads := 0, int64(0)
 		mr, ok := rf.(*metalResident) // the adapter wrapping *resident (backend.go)
@@ -210,7 +211,7 @@ func TestFlintResidentParityMetal(t *testing.T) {
 			if err != nil {
 				t.Fatalf(".giw forward[%d] (paged=%v): %v", i, paged, err)
 			}
-			out[i] = append([]float32(nil), lg...)
+			out[i] = slices.Clone(lg)
 		}
 		return out
 	}

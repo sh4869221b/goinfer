@@ -1,9 +1,9 @@
 name: quality-scans
 
 # The code-quality scans: each keeps a fixed pattern from coming back, or holds a ratchet so a pattern can only shrink
-# (internal/guard/qualityscan's package doc). They run nightly and by hand, not per push and not in the day loop, so pushes
-# stay fast; a red here names the site and the allowlist to change. Nothing opens an issue: check with
-# `gh run list --workflow quality-scans.yml`.
+# (internal/guard/qualityscan's package doc). CI's lint lane and the day loop run the Go scans and the comment census over
+# the tree too; this run is the nightly and by-hand one. A red here names the site and the allowlist to change. Nothing opens
+# an issue: check with `gh run list --workflow quality-scans.yml`.
 on:
   schedule:
     - cron: "41 11 * * *" # daily, 11:41 UTC: clear of govulncheck (08:00), coverage (10:23) and the heartbeat (15:17)
@@ -31,7 +31,5 @@ jobs:
           go test -tags quality_scan -count=1 -v ./internal/guard/qualityscan/ | tee scan.log
           grep -q -- '--- PASS: TestQualityScan_readsEveryModule' scan.log
       # Tracker ids in exported declarations' doc comments, held to testdata/comment_trackers.ratchet.
-      - name: comment_census.py tree
-        run: |
-          python3 scripts/test_comment_census.py
-          python3 scripts/comment_census.py tree
+      - name: repotool comment-census tree
+        run: go run ./cmd/repotool comment-census tree

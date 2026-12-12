@@ -11,7 +11,7 @@
 //
 //   - GOINFER_Q3M_STEP=logits, for each arm (GOINFER_Q3M_ARMS, default int8int8,int4; CPU): teacher-forces every sequence
 //     (ids + path[:-1], the image features from goinfer's own tower) and writes <out>.<arm>.f32, the float32 logits
-//     predicting each path token, [positions, vocab]. Nothing is graded here (scripts/q3vlmoe_grade.py).
+//     predicting each path token, [positions, vocab]. Nothing is graded here (scripts/q3vlmoe_grade.py (removed; git history)).
 //
 //     GOINFER_HEAVY_TESTS=1 GOINFER_Q3M_DIR=<checkpoint dir> GOINFER_Q3M_OUT=<prefix> GOINFER_Q3M_STEP=paths|logits \
 //     go test -tags realckpt ./decoder/ -run TestQwen3VLMoe_goinferLogits -v -timeout 180m
@@ -25,11 +25,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/townsendmerino/goinfer/chat"
+	"github.com/townsendmerino/goinfer/internal/runtime/rope"
 	"github.com/townsendmerino/goinfer/internal/vision"
 	"github.com/townsendmerino/goinfer/multimodal"
 	"github.com/townsendmerino/goinfer/tokenizer"
@@ -186,7 +188,7 @@ func TestQwen3VLMoe_goinferLogits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		hidden := m.w.arch.HiddenDim
+		hidden := m.w.Arch.HiddenDim
 		f, err := os.Create(out + "." + arm + ".f32")
 		if err != nil {
 			t.Fatal(err)
@@ -197,15 +199,15 @@ func TestQwen3VLMoe_goinferLogits(t *testing.T) {
 			if !ok {
 				t.Fatalf("sequence %d names image %q, not one of %v", k, s.Name, q3mImages)
 			}
-			ids := append(append([]int(nil), s.IDs...), s.Path[:len(s.Path)-1]...)
+			ids := append(slices.Clone(s.IDs), s.Path[:len(s.Path)-1]...)
 			spans := spanOf(ids)
-			mp, err := mropePositions(ids, imgTok, [][3]int{im.grid}, merge)
+			mp, err := rope.MRoPEPositions(ids, imgTok, [][3]int{im.grid}, merge)
 			if err != nil {
 				t.Fatal(err)
 			}
 			cache := m.NewCache(len(ids))
-			cache.mropePos, cache.mropeDelta = mp, mropeDelta(mp, len(ids))
-			cache.deepstack = &deepstackRows{spans: spans, rows: im.deep}
+			cache.c.MRopePos, cache.c.MRopeDelta = mp, rope.MRoPEDelta(mp, len(ids))
+			cache.c.Deepstack = &deepstackRows{Spans: spans, Rows: im.deep}
 			h := m.embedN(ids)
 			spliceImageSpans(h, spans, im.merged, hidden)
 			hN, err := m.runLayersFromEmbedN(context.Background(), h, cache, m.cpuFastAttention())

@@ -5,7 +5,7 @@ package decoder
 import (
 	"fmt"
 	"os"
-	"sort"
+	"slices"
 	"testing"
 	"time"
 )
@@ -16,7 +16,7 @@ import (
 // ratio f32 ms/token ÷ f16 ms/token (the decode-rate ratio f16 ÷ f32), read against F3's bars; the streams are allowed
 // to differ (f16 rounds the stored rows), and how far they agree is logged, not gated.
 //
-//	GOINFER_HEAVY_TESTS=1 python3 scripts/timing_lock.py run --label f3-inproc -- \
+//	GOINFER_HEAVY_TESTS=1 go run ./cmd/repotool timing-lock run --label f3-inproc -- \
 //	  go test -tags goinfer_testhooks ./decoder/ -run TestKVF16_F3InProcessAB -v -count=1 -timeout 30m
 func TestKVF16_F3InProcessAB(t *testing.T) {
 	start := time.Now()
@@ -31,12 +31,12 @@ func TestKVF16_F3InProcessAB(t *testing.T) {
 	} {
 		t.Run(mc.name, func(t *testing.T) {
 			h := newCPUDecodeAB(t, mc.env, mc.def, mc.depth)
-			if !h.m.w.arch.kvF16OK() {
+			if !h.m.w.Arch.KVF16OK() {
 				t.Fatalf("%s: family does not take an f16 cache", mc.name)
 			}
 			set := func(f16 bool) {
 				h.m.kvH = f16
-				if got := h.m.NewCache(16).quant == kvqF16; got != f16 {
+				if got := h.m.NewCache(16).c.Quant == kvqF16; got != f16 {
 					t.Fatalf("arm switch did not take: f16=%v, cache f16=%v", f16, got)
 				}
 			}
@@ -75,7 +75,7 @@ func TestKVF16_F3InProcessAB(t *testing.T) {
 				progress("pair %d/%d: f16 %.2f | f32 %.2f ms/tok | rate f16/f32 %.3f | stream prefix agree %d/%d",
 					p+1, mc.pairs, msH, msF, r, same, len(tF))
 			}
-			sort.Float64s(ratios)
+			slices.Sort(ratios)
 			med := ratios[len(ratios)/2]
 			if len(ratios)%2 == 0 {
 				med = (ratios[len(ratios)/2-1] + ratios[len(ratios)/2]) / 2

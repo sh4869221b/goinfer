@@ -27,8 +27,8 @@ jobs:
       matrix:
         include:
           # binary loaders (a panic here takes down a model load from an untrusted file)
-          - { pkg: decoder, fn: FuzzGGUFConfig }
-          - { pkg: decoder, fn: FuzzLoadSerializedWeights }
+          - { pkg: internal/runtime/ggufconfig, fn: FuzzGGUFConfig }
+          - { pkg: internal/runtime/giwcodec, fn: FuzzLoadSerializedWeights }
           - { pkg: decoder, fn: FuzzParseQuantConfig }
           - { pkg: decoder, fn: FuzzGPTQReconstruct }
           - { pkg: decoder, fn: FuzzAWQReconstruct }
@@ -38,6 +38,7 @@ jobs:
           - { pkg: tokenizer, fn: FuzzParseTokenizerJSON }
           - { pkg: tokenizer, fn: FuzzReadGGUFMeta }
           - { pkg: tokenizer, fn: FuzzLoadTekken }
+          - { pkg: tokenizer, fn: FuzzLoadPack }
           - { pkg: multimodal, fn: FuzzParseQwen3PreprocessConfig }
           # serving request parsers (a panic here is a remote DoS on the server)
           - { pkg: internal/app/serveapp, fn: FuzzServeChatRequest }

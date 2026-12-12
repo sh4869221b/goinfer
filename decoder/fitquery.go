@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/townsendmerino/goinfer/internal/runtime/giw"
-	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 )
 
 // FitQuery answers FitAnswer for path and opts. An error is a load that would fail before its memory check, for a reason
@@ -33,12 +32,12 @@ func fitQueryAt(path string, opts Options, read func() int64) (FitAnswer, error)
 		if err != nil {
 			return FitAnswer{}, err
 		}
-		d := decideGIWFitAt(cfg, opts, read)
+		avail := read() // once: an unpriced answer reports the reading, which the guard's own result does not carry
+		d := decideGIWFitAt(cfg, opts, func() int64 { return avail })
 		a := FitAnswer{Guard: "giw", Fits: d.err == nil, Ctx: d.ctx, CtxPinned: d.pinned, CtxCapped: d.pinCtx > 0,
-			MaxCtx: cfg.MaxPositions, NeedBytes: d.need, BudgetBytes: d.budget, KVBytes: max(d.need-d.pinnedExperts-prefillAttnScratchBudget, 0), PinnedExpertBytes: d.pinnedExperts, AvailBytes: d.avail}
+			MaxCtx: cfg.MaxPositions, NeedBytes: d.need, BudgetBytes: d.budget, KVBytes: d.kv, PinnedExpertBytes: d.pinnedExperts, AvailBytes: d.avail}
 		if !d.known {
-			a.Unpriced = unpricedReason(opts, cfg != nil)
-			a.KVBytes = 0
+			a.AvailBytes, a.Unpriced = avail, unpricedReason(opts, cfg != nil, avail)
 		}
 		if d.err != nil {
 			a.Decline = d.err.Error()
@@ -64,12 +63,11 @@ func fitQueryAt(path string, opts Options, read func() int64) (FitAnswer, error)
 		a.MaxCtx = f.cfg.MaxPositions
 	}
 	if pin > 0 {
-		a.Ctx, a.CtxCapped = pin, true
-		a.KVBytes = f.kvAt(pin)
-		a.NeedBytes = max(f.cudaBuildBytes, f.weightBytes+a.KVBytes+f.srcFileBytes+mem.HeapSlackBytes(f.weightBytes, f.srcFileBytes))
+		at := f.atCtx(pin)
+		a.Ctx, a.CtxCapped, a.KVBytes, a.NeedBytes = pin, true, at.kvBytes, at.need()
 	}
 	if f.noGuard || !f.known() {
-		a.Unpriced = unpricedReason(opts, f.cfg != nil && f.weightBytes > 0)
+		a.Unpriced = unpricedReason(opts, f.cfg != nil && f.weightBytes > 0, f.availBytes)
 	}
 	if decline != nil {
 		a.Decline, a.Streamable = decline.Error(), decline.DenseStreamable
@@ -78,12 +76,13 @@ func fitQueryAt(path string, opts Options, read func() int64) (FitAnswer, error)
 	return a, nil
 }
 
-// unpricedReason says why a memory check proceeded without a verdict.
-func unpricedReason(opts Options, readable bool) string {
+// unpricedReason says why a memory check proceeded without a verdict; avail is the available-memory reading the check was priced
+// against (FitQueryAvailable's recorded one, not necessarily this machine's).
+func unpricedReason(opts Options, readable bool, avail int64) string {
 	switch {
 	case loadKnob(opts, knobNoFitGuard) != "":
 		return "the fit guard is off (GOINFER_NO_FIT_GUARD)"
-	case hostRAMAvailable() <= 0:
+	case avail <= 0:
 		return "this machine's available memory could not be read"
 	case !readable:
 		return "the checkpoint's size or config could not be read"
@@ -140,8 +139,7 @@ func PlanResidentLoad(path string, opts Options) (p ResidentPrice, why string, e
 		return ResidentPrice{}, m.be.Name() + " decides its residency only by building it", nil
 	}
 	if p, err = pr.PriceResident(m); err != nil {
-		var d *ResidentDeclineError
-		if errors.As(err, &d) {
+		if d, ok := errors.AsType[*ResidentDeclineError](err); ok {
 			return ResidentPrice{}, d.Reason, nil
 		}
 		return ResidentPrice{}, err.Error(), nil
@@ -175,13 +173,13 @@ func readGIWConfig(path string) (*Config, string, error) {
 	}
 	var cfg Config
 	if err := json.Unmarshal(cfgJSON, &cfg); err != nil {
-		return nil, "", &SerializeError{"config json: " + err.Error()}
+		return nil, "", &SerializeError{Reason: "config json: " + err.Error()}
 	}
-	if r.opensCopiedF32() { // a load refuses it, so fit does not say it fits
+	if r.OpensCopiedF32() { // a load refuses it, so fit does not say it fits
 		return nil, "", fmt.Errorf("%s: %w", filepath.Base(path), errCopiedF32Bundle)
 	}
 	if _, _, err := resolveArchitecture(&cfg); err != nil {
-		return nil, "", &SerializeError{"arch: " + err.Error()}
+		return nil, "", &SerializeError{Reason: "arch: " + err.Error()}
 	}
 	return &cfg, baked, nil
 }

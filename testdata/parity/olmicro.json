@@ -1,0 +1,26 @@
+{
+  "uses": [
+    "core",
+    "loaders",
+    "quant",
+    "deltanet"
+  ],
+  "own": [
+    "internal/runtime/cpuengine/forward_qwen35.go",
+    "decoder/olmicro_test.go",
+    "internal/runtime/families/arch_olmicro.go",
+    "decoder/config/config_olmohybrid.go"
+  ],
+  "deps_hash": "sha256:863048055cfde91684c988d9aa7d42d55776e21f40de940cc36b1152417eb350",
+  "status": "experimental",
+  "validated_at": "be40af4e3",
+  "date": "2026-12-07",
+  "reference": "refforward v0.24.0 f64, anchored to the float32 golden from allenai/olmicro-275m-base modeling_olmicro.py (transformers 5.16.1) and compared in float64 with a run of that code (OlmicroForCausalLM, tiny random)",
+  "machine": "darwin-arm64",
+  "method": "tiny-golden",
+  "metrics": {
+    "argmax_pct": 100.0,
+    "cosine_min": 1.0,
+    "cosine_mean": 1.0
+  }
+}

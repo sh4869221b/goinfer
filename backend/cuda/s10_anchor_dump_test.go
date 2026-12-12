@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -33,7 +35,7 @@ func writeF32(path string, v []float32) error {
 
 // TestS10DeepstackPrefillCUDA_anchorDump is G-S10h's Go half: for each of the four F2a images on Qwen3-VL-2B it
 // writes the token ids, the CPU encoder's pixels and grid, the teacher tokens (the off path's greedy, as the real gate teacher-forces) and the 9 logit vectors (the prefill's last row, then 8 teacher-forced
-// decode steps) of BOTH arms: "off" (the CPU prefill with the sets, then the upload) and "on" (the resident DeepStack prefill), to $GOINFER_S10H_DIR (default ~/goinfer-logs/s10h). scripts/anchor_s10h_hf.py
+// decode steps) of BOTH arms: "off" (the CPU prefill with the sets, then the upload) and "on" (the resident DeepStack prefill), to $GOINFER_S10H_DIR (default ~/goinfer-logs/s10h). scripts/anchor_s10h_hf.py (removed; git history)
 // reads them and computes the Hugging Face float32 side. Nothing is graded here; the line it prints per image is instrument check (i): the off-against-on worst cosine, which must equal the real gate's.
 func TestS10DeepstackPrefillCUDA_anchorDump(t *testing.T) {
 	if os.Getenv("GOINFER_HEAVY_TESTS") != "1" {
@@ -98,11 +100,9 @@ func TestS10DeepstackPrefillCUDA_anchorDump(t *testing.T) {
 	if kv := os.Getenv("GOINFER_S10H_KNOBS"); kv != "" { // the 896 investigation: operator knobs added to the arm's Options, "NAME=VALUE,NAME=VALUE" (e.g. GOINFER_PREFILL_CHUNK=2048)
 		knobs := decoder.Knobs{}
 		if opts.Knobs != nil {
-			for k, v := range *opts.Knobs {
-				knobs[k] = v
-			}
+			maps.Copy(knobs, *opts.Knobs)
 		}
-		for _, p := range strings.Split(kv, ",") {
+		for p := range strings.SplitSeq(kv, ",") {
 			k, v, _ := strings.Cut(p, "=")
 			knobs[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
@@ -170,7 +170,7 @@ func TestS10DeepstackPrefillCUDA_anchorDump(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		refLast = append([]float32(nil), refLast...)
+		refLast = slices.Clone(refLast)
 		r.Reset()
 		if err := m.ResidentUploadPrefillForTest(cache); err != nil {
 			t.Fatal(err)
@@ -186,7 +186,7 @@ func TestS10DeepstackPrefillCUDA_anchorDump(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				o = append(o, append([]float32(nil), lg...))
+				o = append(o, slices.Clone(lg))
 				toks = append(toks, argmaxF(lg))
 			}
 			return o, toks
@@ -198,7 +198,7 @@ func TestS10DeepstackPrefillCUDA_anchorDump(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: resident DeepStack prefill: %v", tag, err)
 		}
-		on, _ := decode(append([]float32(nil), newLast...), teacher)
+		on, _ := decode(slices.Clone(newLast), teacher)
 		worst := 1.0
 		flat := func(x [][]float32) []float32 {
 			var o []float32

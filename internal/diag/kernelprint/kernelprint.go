@@ -6,14 +6,18 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash"
+	"maps"
 	"math"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"testing/fstest"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/gguf"
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg/attn"
+	"github.com/townsendmerino/aikit/v2/linalg/elem"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 )
 
 // Config is the dispatch configuration a fingerprint holds for: two builds that agree on it run the same kernels.
@@ -46,14 +50,9 @@ type Report struct {
 // Digest is one SHA-256 over the configuration and every kernel's fingerprint, in name order: what a key mixes in
 // until it can name the kernels a family's operations use.
 func (r Report) Digest() string {
-	names := make([]string, 0, len(r.Kernels))
-	for n := range r.Kernels {
-		names = append(names, n)
-	}
-	sort.Strings(names)
 	h := sha256.New()
 	h.Write([]byte(r.Config.String() + "\n"))
-	for _, n := range names {
+	for _, n := range slices.Sorted(maps.Keys(r.Kernels)) {
 		h.Write([]byte(n + "=" + r.Kernels[n] + "\n"))
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
@@ -194,13 +193,13 @@ func int4Layouts(w []float32, N, K int) []int4Layout {
 	heap := linalg.QuantizeInt4(w, N, K, group)
 	heapOK := heap.RepackInt4Row4()
 	q4, q4s := int4F16(w, N, K)
-	inPlace, inPlaceOK := linalg.RepackInt4Row4InPlaceF16(q4, q4s, N, K, group)
+	inPlace, inPlaceOK := linalg.RepackInt4InPlace(q4, q4s, N, K, group, linalg.LayoutRow4)
 	// The .giw reader wraps what the emit repacked (row4Emit), and declines a shape or core that cannot run row4.
 	q4g, q4sg := int4F16(w, N, K)
-	if linalg.Int4Row4Usable(N, K, group) {
+	if linalg.PreferredInt4Layout(N, K, group) == linalg.LayoutRow4 {
 		q4g, q4sg = row4Emit(q4g, q4sg, N, K, group)
 	}
-	giw, giwOK := linalg.WrapInt4Row4OnlyF16(q4g, q4sg, N, K, group)
+	giw, giwOK := linalg.WrapInt4(q4g, q4sg, N, K, group, linalg.LayoutRow4)
 	split := linalg.QuantizeInt4(w, N, K, group)
 	splitOK := split.RepackInt4SplitHalf()
 	return []int4Layout{{"canonical", canon, true}, {"row4-heap", heap, heapOK}, {"row4-inplace", inPlace, inPlaceOK}, {"row4-giw", giw, giwOK}, {"split-half", split, splitOK}}
@@ -402,7 +401,7 @@ var suite = []kernel{
 				a := g.vec(M*K, 1)
 				q, sc := linalg.QuantizeRowsInt8(g.mat(N, K, 0.25), N, K)
 				dst := make([]float32, M*N)
-				linalg.MatmulBTQ8Into(workspace(thr, 0), a, q, sc, dst, M, K, N)
+				aikitMatmulQ8Into(workspace(thr, 0), a, q, sc, dst, M, K, N)
 				s.tag("mm", thr, M, K, N)
 				s.f32(dst)
 			})
@@ -413,7 +412,7 @@ var suite = []kernel{
 			a := g.vec(M*K, 1)
 			q, sc := linalg.QuantizeRowsInt8(g.mat(N, K, 0.25), N, K)
 			dst := make([]float32, M*N)
-			linalg.MatmulBTQ8(a, q, sc, dst, M, K, N)
+			aikitMatmulQ8(a, q, sc, dst, M, K, N)
 			s.tag("mm", M, K, N)
 			s.f32(dst)
 		})
@@ -429,7 +428,7 @@ var suite = []kernel{
 					a := g.vec(M*K, 1)
 					q, sc := linalg.QuantizeRowsInt8(g.mat(N, K, 0.25), N, K)
 					dst := make([]float32, M*N)
-					linalg.MatmulBTW8A8Into(workspace(thr, group), a, q, sc, dst, M, K, N)
+					aikitMatmulW8A8Into(workspace(thr, group), a, q, sc, dst, M, K, N)
 					s.tag("mm", group, thr, M, K, N)
 					s.f32(dst)
 				})
@@ -441,7 +440,7 @@ var suite = []kernel{
 			a := g.vec(M*K, 1)
 			q, sc := linalg.QuantizeRowsInt8(g.mat(N, K, 0.25), N, K)
 			dst := make([]float32, M*N)
-			linalg.MatmulBTW8A8(a, q, sc, dst, M, K, N)
+			aikitMatmulW8A8(a, q, sc, dst, M, K, N)
 			s.tag("mm", M, K, N)
 			s.f32(dst)
 		})
@@ -452,12 +451,13 @@ var suite = []kernel{
 				for _, K := range kG32 {
 					for _, M := range mLarge {
 						a := g.vec(M*K, 1)
-						var ops []linalg.W8A8Op
+						var ops []linalg.BatchOp
 						for _, N := range []int{8, 4, 12} {
 							q, sc := linalg.QuantizeRowsInt8(g.mat(N, K, 0.25), N, K)
-							ops = append(ops, linalg.W8A8Op{BQ: q, Scales: sc, Dst: make([]float32, M*N), N: N})
+							wm := linalg.WrapInt8(q, sc, N, K, true)
+							ops = append(ops, linalg.BatchOp{W: &wm, Dst: make([]float32, M*N)})
 						}
-						linalg.MatmulBTW8A8Batch(workspace(thr, group), a, M, K, ops)
+						linalg.MatmulBTBatchInto(workspace(thr, group), a, M, ops)
 						s.tag("batch", group, thr, M, K)
 						for _, op := range ops {
 							s.f32(op.Dst)
@@ -587,17 +587,15 @@ var suite = []kernel{
 					for _, M := range mLarge {
 						a := g.vec(M*K, 1)
 						for _, repack := range []bool{false, true} {
-							var ops []linalg.W4A8Op
+							var ops []linalg.BatchOp
 							for _, N := range []int{8, 4, 12} {
 								wm := linalg.QuantizeInt4(g.mat(N, K, 0.25), N, K, 32)
 								if repack {
 									wm.RepackInt4Row4()
 								}
-								q4, q4s, _, _ := wm.Int4F16()
-								row4, row4s, _ := wm.Int4Row4F16()
-								ops = append(ops, linalg.W4A8Op{W4: q4, ScalesF16: q4s, Row4: row4, Row4ScalesF16: row4s, Dst: make([]float32, M*N), N: N})
+								ops = append(ops, linalg.BatchOp{W: &wm, Dst: make([]float32, M*N)})
 							}
-							linalg.MatmulBTW4A8Batch(workspace(thr, group), a, M, K, 32, ops)
+							linalg.MatmulBTBatchInto(workspace(thr, group), a, M, ops)
 							s.tag("batch", group, thr, M, K)
 							s.ok(repack)
 							for _, op := range ops {
@@ -676,8 +674,22 @@ var suite = []kernel{
 				for _, M := range []int{1, 2, 5, 17} {
 					kvDim := 2*hd + 3
 					a, keys, dst := g.vec(M*hd, 1), g.vec(nKeys*kvDim, 1), make([]float32, M*nKeys)
-					linalg.MatmulQKAcc64(a, keys, dst, M, hd, nKeys, hd, kvDim)
+					attn.MatmulQKAcc64(a, keys, dst, M, hd, nKeys, hd, kvDim)
 					s.tag("qk", hd, nKeys, M)
+					s.f32(dst)
+				}
+			}
+		}
+	}},
+	{"linalg.MatmulQKAcc64F16", func(s *sink, g *gen) {
+		for _, hd := range headDims() {
+			for _, nKeys := range []int{1, 2, 7, 64, 513} {
+				for _, M := range []int{1, 2, 5, 17} {
+					kvDim := 2*hd + 3
+					a, keys, dst := g.vec(M*hd, 1), make([]uint16, nKeys*kvDim), make([]float32, M*nKeys)
+					linalg.F32ToF16Slice(keys, g.vec(nKeys*kvDim, 1))
+					attn.MatmulQKAcc64F16(a, keys, dst, M, hd, nKeys, hd, kvDim)
+					s.tag("qk16", hd, nKeys, M)
 					s.f32(dst)
 				}
 			}
@@ -689,8 +701,22 @@ var suite = []kernel{
 				for _, G := range []int{1, 2, 4, 6, 8} {
 					kvDim := 2*hd + 3
 					a, keys, dst := g.vec(G*hd, 1), g.vec(nKeys*kvDim, 1), make([]float32, G*nKeys)
-					linalg.MatmulQKAcc64Group(a, keys, dst, G, hd, nKeys, hd, kvDim)
+					attn.MatmulQKAcc64Group(a, keys, dst, G, hd, nKeys, hd, kvDim)
 					s.tag("qk", hd, nKeys, G)
+					s.f32(dst)
+				}
+			}
+		}
+	}},
+	{"linalg.MatmulQKAcc64GroupF16", func(s *sink, g *gen) {
+		for _, hd := range headDims() {
+			for _, nKeys := range []int{1, 2, 7, 64, 513} {
+				for _, G := range []int{1, 2, 4, 6, 7, 8} {
+					kvDim := 2*hd + 3
+					a, keys, dst := g.vec(G*hd, 1), make([]uint16, nKeys*kvDim), make([]float32, G*nKeys)
+					linalg.F32ToF16Slice(keys, g.vec(nKeys*kvDim, 1))
+					attn.MatmulQKAcc64GroupF16(a, keys, dst, G, hd, nKeys, hd, kvDim)
+					s.tag("qk16", hd, nKeys, G)
 					s.f32(dst)
 				}
 			}
@@ -703,8 +729,23 @@ var suite = []kernel{
 					kvDim := 2*hd + 3
 					scores, vals := g.probs(M, nKeys), g.vec(nKeys*kvDim, 1)
 					dst, acc := make([]float32, M*hd), make([]float64, hd)
-					linalg.MatmulAVAcc64(scores, vals, dst, acc, M, nKeys, hd, hd, kvDim)
+					attn.MatmulAVAcc64(scores, vals, dst, acc, M, nKeys, hd, hd, kvDim)
 					s.tag("av", hd, nKeys, M)
+					s.f32(dst)
+				}
+			}
+		}
+	}},
+	{"linalg.MatmulAVAcc64F16", func(s *sink, g *gen) {
+		for _, hd := range headDims() {
+			for _, nKeys := range []int{1, 2, 7, 64, 513} {
+				for _, M := range []int{1, 2, 5, 17} {
+					kvDim := 2*hd + 3
+					scores, vals := g.probs(M, nKeys), make([]uint16, nKeys*kvDim)
+					linalg.F32ToF16Slice(vals, g.vec(nKeys*kvDim, 1))
+					dst, acc := make([]float32, M*hd), make([]float64, hd)
+					attn.MatmulAVAcc64F16(scores, vals, dst, acc, M, nKeys, hd, hd, kvDim)
+					s.tag("av16", hd, nKeys, M)
 					s.f32(dst)
 				}
 			}
@@ -717,9 +758,61 @@ var suite = []kernel{
 					kvDim := 2*hd + 3
 					scores, vals := g.probs(G, nKeys), g.vec(nKeys*kvDim, 1)
 					dst, acc := make([]float32, G*hd), make([]float64, G*hd)
-					linalg.MatmulAVAcc64Group(scores, vals, dst, acc, G, nKeys, hd, hd, kvDim)
+					attn.MatmulAVAcc64Group(scores, vals, dst, acc, G, nKeys, hd, hd, kvDim)
 					s.tag("av", hd, nKeys, G)
 					s.f32(dst)
+				}
+			}
+		}
+	}},
+	{"linalg.MatmulAVAcc64GroupF16", func(s *sink, g *gen) {
+		for _, hd := range headDims() {
+			for _, nKeys := range []int{1, 2, 7, 64, 513} {
+				for _, G := range []int{1, 2, 4, 6, 7, 8} {
+					kvDim := 2*hd + 3
+					scores, vals := g.probs(G, nKeys), make([]uint16, nKeys*kvDim)
+					linalg.F32ToF16Slice(vals, g.vec(nKeys*kvDim, 1))
+					dst, acc := make([]float32, G*hd), make([]float64, G*hd)
+					attn.MatmulAVAcc64GroupF16(scores, vals, dst, acc, G, nKeys, hd, hd, kvDim)
+					s.tag("av16", hd, nKeys, G)
+					s.f32(dst)
+				}
+			}
+		}
+	}},
+	{"linalg.SoftmaxExpAcc64", func(s *sink, g *gen) {
+		// Rows under four scores take the scalar loop, the rest the vector kernel. A masked tail (-Inf) and a score far under
+		// the maximum, whose exp is zero, make it hand a block to math.Exp.
+		for _, n := range []int{1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64, 100, 513, 1000} {
+			for kind := range 3 {
+				row := g.vec(n, 8)
+				switch kind {
+				case 1:
+					for j := n/2 + 1; j < n; j++ {
+						row[j] = float32(math.Inf(-1))
+					}
+				case 2:
+					row[n/2] = -800
+				}
+				sum := attn.SoftmaxExpAcc64(row, float64(slices.Max(row)))
+				s.tag("smexp", n, kind, int(math.Float64bits(sum)))
+				s.f32(row)
+			}
+		}
+	}},
+	{"linalg.SwiGLUAcc64", func(s *sink, g *gen) {
+		// The decode activation's sizes and short ones, over the gates' working scale and a wide one. Kind 1 puts a value math.Exp handles
+		// off its main path (zero, or one huge enough to overflow) in the middle, so the vector kernel hands a block to the scalar loop.
+		for _, n := range []int{1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64, 100, 811, 4864, 8960} {
+			for _, scale := range []float32{2, 60} {
+				for kind := range 2 {
+					gate, up := g.vec(n, scale), g.vec(n, 1)
+					if kind == 1 {
+						gate[n/2] = []float32{0, -1e30, 1e30}[n%3]
+					}
+					elem.SwiGLUAcc64(gate, up)
+					s.tag("swiglu", n, int(scale), kind)
+					s.f32(gate)
 				}
 			}
 		}
@@ -734,11 +827,11 @@ var suite = []kernel{
 					}
 				}
 				dst := make([]float32, n)
-				linalg.SoftmaxRowContractInto(dst, src)
+				elem.SoftmaxRowContractInto(dst, src)
 				s.tag("sm", n, masked)
 				s.f32(dst)
 				// In place, as internal/whisper calls it.
-				linalg.SoftmaxRowContractInto(src, src)
+				elem.SoftmaxRowContractInto(src, src)
 				s.f32(src)
 			}
 		}
@@ -748,25 +841,25 @@ var suite = []kernel{
 			for _, scale := range []float32{1, 0.125} {
 				src := g.vec(n, 4)
 				dst := make([]float32, n)
-				linalg.SoftmaxRowScaledContractInto(dst, src, scale)
+				elem.SoftmaxRowScaledContractInto(dst, src, scale)
 				s.tag("sms", n)
 				s.f32(dst)
 				// In place, as internal/audio's Whisper encoder calls it.
-				linalg.SoftmaxRowScaledContractInto(src, src, scale)
+				elem.SoftmaxRowScaledContractInto(src, src, scale)
 				s.f32(src)
 			}
 		}
 	}},
-	{"linalg.SiLUContractInto", func(s *sink, g *gen) { contractActivation(s, g, "silu", linalg.SiLUContractInto) }},
-	{"linalg.GELUContractInto", func(s *sink, g *gen) { contractActivation(s, g, "gelu", linalg.GELUContractInto) }},
-	{"linalg.GELUTanhContractInto", func(s *sink, g *gen) { contractActivation(s, g, "gelutanh", linalg.GELUTanhContractInto) }},
+	{"linalg.SiLUContractInto", func(s *sink, g *gen) { contractActivation(s, g, "silu", elem.SiLUContractInto) }},
+	{"linalg.GELUContractInto", func(s *sink, g *gen) { contractActivation(s, g, "gelu", elem.GELUContractInto) }},
+	{"linalg.GELUTanhContractInto", func(s *sink, g *gen) { contractActivation(s, g, "gelutanh", elem.GELUTanhContractInto) }},
 	{"linalg.GatherVBlockMajor", func(s *sink, g *gen) {
 		for _, hd := range []int{16, 64} {
 			for _, nKeys := range []int{1, 5, 512, 513, 1100} {
 				kvDim := 2 * hd
 				keys, vals := g.vec(nKeys*kvDim, 1), g.vec(nKeys*kvDim, 1)
 				kh, vBlk := make([]float32, nKeys*hd), make([]float32, nKeys*hd)
-				linalg.GatherVBlockMajor(kh, vBlk, keys, vals, 1, hd, kvDim, nKeys)
+				attn.GatherVBlockMajor(kh, vBlk, keys, vals, 1, hd, kvDim, nKeys)
 				s.tag("g", hd, nKeys)
 				s.f32(kh)
 				s.f32(vBlk)
@@ -784,7 +877,7 @@ var suite = []kernel{
 						kvDim := hd
 						keys, vals := g.vec(nKeys*kvDim, 1), g.vec(nKeys*kvDim, 1)
 						kh, vBlk := make([]float32, nKeys*hd), make([]float32, nKeys*hd)
-						linalg.GatherVBlockMajor(kh, vBlk, keys, vals, 0, hd, kvDim, nKeys)
+						attn.GatherVBlockMajor(kh, vBlk, keys, vals, 0, hd, kvDim, nKeys)
 						qh, ch := g.vec(kt*hd, 1), make([]float32, kt*hd)
 						lo, hi := make([]int, kt), make([]int, kt)
 						for i := range kt {
@@ -793,7 +886,7 @@ var suite = []kernel{
 								lo[i] = max(0, hi[i]-window)
 							}
 						}
-						ok := linalg.AttendTileFused(linalg.MatmulBT, qh, kh, vBlk, ch, linalg.NewFusedAttnScratch(kt, hd), kt, hd, nKeys, 1/math.Sqrt(float64(hd)), lo, hi)
+						ok := attn.AttendTileFused(linalg.MatmulBT, qh, kh, vBlk, ch, attn.NewFusedAttnScratch(kt, hd), kt, hd, nKeys, 1/math.Sqrt(float64(hd)), lo, hi)
 						s.tag("fa", hd, nKeys, kt, window)
 						s.ok(ok)
 						s.f32(ch)
@@ -813,7 +906,7 @@ var suite = []kernel{
 						kvDim := hd
 						keys, vals := g.vec(nKeys*kvDim, 1), g.vec(nKeys*kvDim, 1)
 						kh, vBlk := make([]float32, nKeys*hd), make([]float32, nKeys*hd)
-						linalg.GatherVBlockMajor(kh, vBlk, keys, vals, 0, hd, kvDim, nKeys)
+						attn.GatherVBlockMajor(kh, vBlk, keys, vals, 0, hd, kvDim, nKeys)
 						qh, ch := g.vec(kt*hd, 1), make([]float32, kt*hd)
 						lo, hi := make([]int, kt), make([]int, kt)
 						for i := range kt {
@@ -822,7 +915,7 @@ var suite = []kernel{
 								lo[i] = max(0, hi[i]-window)
 							}
 						}
-						ok := linalg.AttendTileFusedContractExp(linalg.MatmulBT, qh, kh, vBlk, ch, linalg.NewFusedAttnScratch(kt, hd), kt, hd, nKeys, 1/math.Sqrt(float64(hd)), lo, hi)
+						ok := attn.AttendTileFusedContractExp(linalg.MatmulBT, qh, kh, vBlk, ch, attn.NewFusedAttnScratch(kt, hd), kt, hd, nKeys, 1/math.Sqrt(float64(hd)), lo, hi)
 						s.tag("fac", hd, nKeys, kt, window)
 						s.ok(ok)
 						s.f32(ch)
@@ -836,21 +929,21 @@ var suite = []kernel{
 func init() {
 	// embed: every GGUF type the reader dequantizes, read through GGUFFile.Tensor as goinfer's loader does.
 	for _, t := range append([]ggmlType{{"F32", 0, 1, 4, nil, -1}, {"F16", 1, 1, 2, nil, -1}, {"BF16", 30, 1, 2, nil, -1}}, ggmlTypes...) {
-		suite = append(suite, kernel{"embed.GGUFFile(" + t.name + ").Tensor", func(s *sink, g *gen) { ggufTensor1(s, g, t) }})
+		suite = append(suite, kernel{"gguf.GGUFFile(" + t.name + ").Tensor", func(s *sink, g *gen) { ggufTensor1(s, g, t) }})
 	}
 	suite = append(suite,
-		kernel{"embed.DequantMXFP4Blocks", func(s *sink, g *gen) {
+		kernel{"gguf.DequantMXFP4Blocks", func(s *sink, g *gen) {
 			mx := ggmlTypeByName("MXFP4")
 			for _, n := range []int{1, 2, 7, 64} {
 				dst := make([]float32, n*32)
-				if err := embed.DequantMXFP4Blocks(g.blocks(mx, n), n, dst); err != nil {
+				if err := gguf.DequantMXFP4Blocks(g.blocks(mx, n), n, dst); err != nil {
 					panic(err)
 				}
 				s.tag("mx", n)
 				s.f32(dst)
 			}
 		}},
-		kernel{"embed.DequantMXFP4Split", func(s *sink, g *gen) {
+		kernel{"gguf.DequantMXFP4Split", func(s *sink, g *gen) {
 			mx := ggmlTypeByName("MXFP4")
 			for _, n := range []int{1, 2, 7, 64} {
 				raw := g.blocks(mx, n)
@@ -860,7 +953,7 @@ func init() {
 					blocks = append(blocks, raw[b*17+1:b*17+17]...)
 				}
 				dst := make([]float32, n*32)
-				if err := embed.DequantMXFP4Split(blocks, scales, n, dst); err != nil {
+				if err := gguf.DequantMXFP4Split(blocks, scales, n, dst); err != nil {
 					panic(err)
 				}
 				s.tag("mx", n)
@@ -870,8 +963,8 @@ func init() {
 	)
 	for _, dtype := range []string{"F32", "F16", "BF16"} {
 		suite = append(suite,
-			kernel{"embed.SafetensorsFile(" + dtype + ").TensorF32", func(s *sink, g *gen) { safetensorsRead(s, g, dtype, false) }},
-			kernel{"embed.Tensor(" + dtype + ").SubF32Transposed", func(s *sink, g *gen) { safetensorsRead(s, g, dtype, true) }},
+			kernel{"safetensors.SafetensorsFile(" + dtype + ").TensorF32", func(s *sink, g *gen) { safetensorsRead(s, g, dtype, false) }},
+			kernel{"safetensors.Tensor(" + dtype + ").SubF32Transposed", func(s *sink, g *gen) { safetensorsRead(s, g, dtype, true) }},
 		)
 	}
 }
@@ -903,7 +996,7 @@ func ggufTensor1(s *sink, g *gen, t ggmlType) {
 			default:
 				data = g.blocks(t, rows*cols/t.elems)
 			}
-			f, err := embed.OpenGGUFBytes(buildGGUF([]ggufTensor{{"w", []uint64{uint64(cols), uint64(rows)}, t.id, data}}))
+			f, err := gguf.OpenGGUFBytes(buildGGUF([]ggufTensor{{"w", []uint64{uint64(cols), uint64(rows)}, t.id, data}}))
 			if err != nil {
 				panic(fmt.Sprintf("kernelprint: GGUF %s: %v", t.name, err))
 			}
@@ -931,7 +1024,7 @@ func safetensorsRead(s *sink, g *gen, dtype string, transposed bool) {
 		case "BF16":
 			data = u16bytes(g.bf16(rows*cols, 100, 150))
 		}
-		f, err := embed.OpenSafetensorsFromFS(fstest.MapFS{"m.safetensors": {Data: buildSafetensors([]stTensor{{"w", dtype, []int{rows, cols}, data}})}}, "m.safetensors")
+		f, err := safetensors.OpenSafetensorsFromFS(fstest.MapFS{"m.safetensors": {Data: buildSafetensors([]stTensor{{"w", dtype, []int{rows, cols}, data}})}}, "m.safetensors")
 		if err != nil {
 			panic(fmt.Sprintf("kernelprint: safetensors %s: %v", dtype, err))
 		}

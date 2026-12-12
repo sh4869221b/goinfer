@@ -11,48 +11,22 @@ import (
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
 )
 
-// TestPhi3_descriptor checks the phi3 adapter resolves the llama-like descriptor: RMSNorm
-// no-offset, Pre2, SwiGLU, no QK-norm, no bias, full rotary (no partial_rotary_factor),
-// single-base RoPE, untied head finalized at load.
-func TestPhi3_descriptor(t *testing.T) {
-	cfg := &Config{
-		ModelType: "phi3", HiddenDim: 64, NumLayers: 3, NumHeads: 4, NumKVHeads: 2,
-		VocabSize: 128, IntermediateDim: 128, RMSNormEps: 1e-5, RoPEGlobalBase: 10000,
-	}
-	arch, schema, err := resolveArchitecture(cfg)
-	if err != nil {
-		t.Fatalf("resolveArchitecture: %v", err)
-	}
-	if schema != &phi3TensorSchema {
-		t.Fatalf("schema mismatch")
-	}
-	if arch.Name != "phi3" || arch.Norm != NormRMS || arch.RMSAddOne || arch.NormPlacement != NormPre2 {
-		t.Errorf("descriptor wrong: %+v", arch)
-	}
-	if arch.QKNorm || arch.QKVBias || arch.MoE != nil {
-		t.Errorf("phi3 dense: QKNorm=%v QKVBias=%v MoE=%v", arch.QKNorm, arch.QKVBias, arch.MoE != nil)
-	}
-	if arch.HeadDim != 16 || arch.RotaryDim != 0 { // 64/4=16; full rotary
-		t.Errorf("HeadDim=%d RotaryDim=%d, want 16/0", arch.HeadDim, arch.RotaryDim)
-	}
-}
-
 // TestPhi3_textParity loads the tiny-random Phi-3 checkpoint and gates the full forward
 // (last-logit cosine + greedy continuation, both m.forward and Generate) against the HF
 // golden. Exercises the fused qkv_proj / gate_up_proj split + GQA + the generic llama
-// forward. Fixture: scripts/pin_phi3_tiny.py.
+// forward. Fixture: the phi3_tiny pin script (refforward's docs/anchors.md).
 func TestPhi3_textParity(t *testing.T) {
 	const golden = "../testdata/phi3_tiny_text_golden.json"
 	const ckpt = "../testdata/phi3-tiny"
 	raw, err := os.ReadFile(golden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no golden — run scripts/pin_phi3_tiny.py")
+		t.Skipf("no golden — run go generate -run refforward ./decoder/")
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
 	}
 	if _, err := os.Stat(ckpt); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no checkpoint at %s — run scripts/pin_phi3_tiny.py", ckpt)
+		t.Skipf("no checkpoint at %s — restore the committed fixture (built by its pin script; refforward's docs/anchors.md names it)", ckpt)
 	}
 	var g struct {
 		PromptIDs       []int     `json:"prompt_ids"`

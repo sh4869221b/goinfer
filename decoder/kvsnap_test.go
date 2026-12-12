@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/townsendmerino/goinfer/internal/runtime/kvmgr"
+	"github.com/townsendmerino/goinfer/internal/runtime/kvsnap"
 )
 
 // The prefix snapshot's policy (kvsnap.go) on a hash fake: mc3Fake's rows are a hash of each position's input and its logits a hash
@@ -268,6 +269,59 @@ func TestKVSnapshot_namespaceIsolation(t *testing.T) {
 	}
 }
 
+// A read-only scope (a client's side request) takes no snapshot but still restores one: the same session under an ordinary scope
+// takes them (the control), and a read-only request after it restores what the ordinary ones left.
+func TestKVSnapshot_readOnlyTakesNoneButRestores(t *testing.T) {
+	run := func(m *Model, sc KVScope, p []int) *Generation {
+		ch, gen := m.Generate(WithKVScope(context.Background(), sc), p, 4, SamplingParams{})
+		for range ch {
+		}
+		if gen.Err() != nil {
+			t.Fatal(gen.Err())
+		}
+		return gen
+	}
+	for _, ro := range []bool{false, true} {
+		m, f := loadWithSnapFake(t, 1<<30, "", 0)
+		_, _, _, _, _, _, vocab := m.Dims()
+		s := newSnapSession(vocab)
+		for _, p := range [][]int{s.a, s.j, s.b} {
+			run(m, KVScope{ReadOnly: ro}, p)
+		}
+		if ro && f.taken != 0 {
+			t.Errorf("read-only: %d snapshots taken, want none", f.taken)
+		}
+		if !ro && f.taken == 0 {
+			t.Fatalf("the control: an ordinary session took no snapshot, so the read-only case proves nothing")
+		}
+	}
+	// One request alone: J, which takes A's slot. Ordinary, it snapshots A on the way in (the control); read-only, it takes none.
+	for _, ro := range []bool{false, true} {
+		m, f := loadWithSnapFake(t, 1<<30, "", 0)
+		_, _, _, _, _, _, vocab := m.Dims()
+		s := newSnapSession(vocab)
+		run(m, KVScope{}, s.a)
+		taken := f.taken
+		run(m, KVScope{ReadOnly: ro}, s.j)
+		switch {
+		case ro && f.taken != taken:
+			t.Errorf("a read-only J took %d snapshots, want none", f.taken-taken)
+		case !ro && f.taken == taken:
+			t.Fatalf("the control: an ordinary J took no snapshot of A, so the read-only case proves nothing")
+		}
+	}
+	// A read-only B after two ordinary requests still restores what they left. (B displaces nothing, so it takes no snapshot
+	// under either scope: what it takes is not the point here.)
+	m, _ := loadWithSnapFake(t, 1<<30, "", 0)
+	_, _, _, _, _, _, vocab := m.Dims()
+	s := newSnapSession(vocab)
+	run(m, KVScope{}, s.a)
+	run(m, KVScope{}, s.j)
+	if g := run(m, KVScope{ReadOnly: true}, s.b); g.KVSnapRestored == 0 {
+		t.Errorf("a read-only request restored nothing from the ordinary requests' snapshots")
+	}
+}
+
 // The budget holds, the least recently used goes first, and a longer prompt of the same prefix replaces a shorter snapshot.
 func TestKVSnapshot_budgetEvictionAndReplace(t *testing.T) {
 	m, f := loadWithSnapFake(t, 2_300_000, "", 0) // 1,024-row snapshots are 1.05 MB: two fit
@@ -284,7 +338,7 @@ func TestKVSnapshot_budgetEvictionAndReplace(t *testing.T) {
 	if st.Held != 2 || st.Evicted != 1 || st.EvictedUnused != 1 || st.Used > st.Budget {
 		t.Errorf("after a third family: %+v", st)
 	}
-	if x, lcp := m.kvSnaps.best(m.kvRootIn(nil, ""), fam(10, 1024)); x != nil && lcp >= 1024 {
+	if x, lcp := m.kvSnaps.Best(m.kvRootIn(nil, ""), fam(10, 1024)); x != nil && lcp >= 1024 {
 		t.Errorf("the evicted family still holds a snapshot")
 	}
 	// the same prefix again, longer: it replaces
@@ -403,31 +457,27 @@ func TestKVSnapshot_aRestoreDoesNotHoldTheFamilyTwice(t *testing.T) {
 // TestKVSnapStore_reserveHoldsTheBudget: reservations racing for the last room never charge past the budget; room and charge are one step.
 func TestKVSnapStore_reserveHoldsTheBudget(t *testing.T) {
 	const n = 1 << 20
-	st := newKVSnapStore(n)
+	st := kvsnap.NewStore(n)
 	var over atomic.Int64
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 200000 {
 				if st.Reserve(n, true) {
-					st.mu.Lock()
-					if st.used > st.budget {
+					if st.Stats().Used > n {
 						over.Add(1)
 					}
-					st.mu.Unlock()
 					st.Release(n)
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if c := over.Load(); c != 0 {
 		t.Errorf("%d reservations charged past the budget", c)
 	}
-	if st.used != 0 {
-		t.Errorf("%d bytes left charged", st.used)
+	if u := st.Stats().Used; u != 0 {
+		t.Errorf("%d bytes left charged", u)
 	}
 }
 
@@ -442,21 +492,21 @@ func (f fixedSizeSnap) Release()        {}
 // TestKVSnapStore_noEvictionForWhatCannotFit: bytes reserved outside the list cannot be dropped, so a reservation that would not fit even with
 // every snapshot gone drops none of them.
 func TestKVSnapStore_noEvictionForWhatCannotFit(t *testing.T) {
-	st := newKVSnapStore(100)
-	st.add(&kvSnap{h: fixedSizeSnap{40}}, nil, 0, 0)
+	st := kvsnap.NewStore(100)
+	st.Add(&kvsnap.Entry{Handle: fixedSizeSnap{40}}, nil, 0, 0)
 	if !st.Reserve(40, false) { // a copy another caller holds
 		t.Fatal("the first reservation")
 	}
 	if st.Reserve(70, true) {
 		t.Fatal("70 bytes fit beside 40 reserved under a budget of 100")
 	}
-	if len(st.list) != 1 || st.used != 80 {
-		t.Errorf("after the refusal: %d snapshots held, %d bytes used; want the one snapshot, 80", len(st.list), st.used)
+	if s := st.Stats(); s.Held != 1 || s.Used != 80 {
+		t.Errorf("after the refusal: %d snapshots held, %d bytes used; want the one snapshot, 80", s.Held, s.Used)
 	}
 	if !st.Reserve(60, true) {
 		t.Fatal("60 bytes fit beside 40 reserved once the snapshot goes")
 	}
-	if len(st.list) != 0 || st.used != 100 {
-		t.Errorf("after making room: %d snapshots held, %d bytes used", len(st.list), st.used)
+	if s := st.Stats(); s.Held != 0 || s.Used != 100 {
+		t.Errorf("after making room: %d snapshots held, %d bytes used", s.Held, s.Used)
 	}
 }

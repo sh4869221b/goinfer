@@ -10,8 +10,10 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg/attn"
+	"github.com/townsendmerino/aikit/v2/linalg/elem"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 )
 
 // Qwen2.5-VL vision tower — aikit's second ViT family (after SigLIP / encoder.go),
@@ -19,8 +21,9 @@ import (
 // fixed-resolution (896×896 → 256 tokens, learned absolute pos, LayerNorm,
 // gelu-tanh MLP), this is DYNAMIC-resolution: pre-flattened patches + grid_thw,
 // 2D rotary, RMSNorm, windowed + full attention, a gated SiLU MLP, and a
-// spatial-merge patch merger. Parity is cosine vs the HF
-// Qwen2_5_VisionTransformerPretrainedModel golden (scripts/oracle/pin_qwen25vl_vision.py),
+// spatial-merge patch merger. Parity is cosine vs the
+// Qwen2_5_VisionTransformerPretrainedModel golden (internal/vision/testdata/qwen25vl_vision_golden.json,
+// regenerated via GOWORK=off go generate -run refforward ./internal/vision/),
 // gated in two stages: the ViT pre-merge hidden and the merged image features.
 //
 // Forward takes pre-patchified input (goinfer's Qwen-VL preprocessor does
@@ -184,7 +187,7 @@ func LoadQwenVisionEncoder(dir string, quant bool) (*QwenVisionEncoder, error) {
 		if err != nil {
 			return nil
 		}
-		return append([]float32(nil), v...) // copy out so st can close
+		return slices.Clone(v) // copy out so st can close
 	}
 	hidden, inter := cfg.HiddenSize, cfg.IntermediateSize
 	qm := func(name string, rows, cols int) linalg.WeightMat {
@@ -243,7 +246,7 @@ func LoadQwenVisionEncoder(dir string, quant bool) (*QwenVisionEncoder, error) {
 
 // qwenTensorPrefix reports the namespace the tower is nested under: "visual." for
 // the tiny saved checkpoint, "model.visual." inside a full HF VL safetensors.
-func qwenTensorPrefix(st *embed.SafetensorsFile) string {
+func qwenTensorPrefix(st *safetensors.SafetensorsFile) string {
 	for _, pfx := range []string{"visual.", "model.visual."} {
 		if _, err := st.Tensor(pfx + "patch_embed.proj.weight"); err == nil {
 			return pfx
@@ -488,7 +491,7 @@ func attendPackedInto(out, q, k, v []float32, hidden, nH int, cu []int, scale fl
 
 	attendHead := func(ws *encHeadScratch, mm func(a, b, dst []float32, M, K, N int), head, start, n int) error {
 		off := head * hd
-		linalg.GatherVBlockMajor(ws.kh, ws.vBlk, k[start*hidden:], v[start*hidden:], head, hd, hidden, n)
+		attn.GatherVBlockMajor(ws.kh, ws.vBlk, k[start*hidden:], v[start*hidden:], head, hd, hidden, n)
 		for i := range n {
 			gi := start + i
 			copy(ws.qh[i*hd:(i+1)*hd], q[gi*hidden+off:gi*hidden+off+hd])
@@ -496,7 +499,7 @@ func attendPackedInto(out, q, k, v []float32, hidden, nH int, cu []int, scale fl
 		for i := range n {
 			ws.hi[i] = n - 1 // full bidirectional attention within this segment
 		}
-		if !linalg.AttendTileFusedContractExp(mm, ws.qh[:n*hd], ws.kh[:n*hd], ws.vBlk[:n*hd], ws.ch[:n*hd], ws.fused, n, hd, n, scale, s.loFull[:n], ws.hi[:n]) {
+		if !attn.AttendTileFusedContractExp(mm, ws.qh[:n*hd], ws.kh[:n*hd], ws.vBlk[:n*hd], ws.ch[:n*hd], ws.fused, n, hd, n, scale, s.loFull[:n], ws.hi[:n]) {
 			return fmt.Errorf("vision: AttendTileFused declined for n=%d hd=%d — scratch sizing invariant violated", n, hd)
 		}
 		for i := range n {
@@ -526,9 +529,7 @@ func attendPackedInto(out, q, k, v []float32, hidden, nH int, cu []int, scale fl
 			if h0 >= h1 {
 				continue
 			}
-			wg.Add(1)
-			go func(w, h0, h1 int) {
-				defer wg.Done()
+			wg.Go(func() {
 				ws := &s.headPool[w]
 				for head := h0; head < h1; head++ {
 					if err := attendHead(ws, ws.mmWS.MatmulBT, head, start, n); err != nil {
@@ -536,7 +537,7 @@ func attendPackedInto(out, q, k, v []float32, hidden, nH int, cu []int, scale fl
 						return
 					}
 				}
-			}(w, h0, h1)
+			})
 		}
 		wg.Wait()
 		for _, err := range errs {
@@ -616,7 +617,7 @@ func (e *QwenVisionEncoder) mlpInto(down, x []float32, b *qwenBlock, seq int, s 
 	n := len(gate)
 	parallelChunks(n, func(lo, hi int) {
 		g := gate[lo:hi]
-		linalg.SiLUContractInto(g, g)
+		elem.SiLUContractInto(g, g)
 		u := up[lo:hi]
 		k := len(g)
 		if k > 0 {
@@ -833,6 +834,6 @@ func rmsNormRows(out, x, w []float32, start, end, dim int) {
 // (distinct from SigLIP's gelu-tanh).
 func geluErf(x []float32) {
 	parallelChunks(len(x), func(lo, hi int) {
-		linalg.GELUContractInto(x[lo:hi], x[lo:hi])
+		elem.GELUContractInto(x[lo:hi], x[lo:hi])
 	})
 }

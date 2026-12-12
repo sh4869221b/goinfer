@@ -27,14 +27,13 @@ import (
 // cache; each is read back against what the model reports delivering (docs/measurements/kv-precision-2026-10/g3.md).
 var g3MetalNotBuilt = []string{
 	"phi3-tiny/auto", "phi3-tiny/f32", "phi3-tiny/f16", "phi3-tiny/i8",
-	"lfm2-tiny/auto", "lfm2-tiny/f32",
 	"gemma4-moe-kv-tiny/auto", "gemma4-moe-kv-tiny/f32",
 }
 
 // g3MetalMatrixDiffers are the no-resident cells whose CPU cache is not what the matrix's Metal cell says: the matrix reads the
 // family's Metal answer, the load runs the CPU's (G3's record).
 var g3MetalMatrixDiffers = []string{
-	"phi3-tiny/auto", "lfm2-tiny/auto", "gemma4-moe-kv-tiny/auto",
+	"gemma4-moe-kv-tiny/auto",
 }
 
 // TestKVDeliveredBytes_Metal is G3's Metal half: every Metal cell the
@@ -57,8 +56,7 @@ func TestKVDeliveredBytes_Metal(t *testing.T) {
 				kv = ""
 			}
 			m, err := decoder.Load(filepath.Join("../../testdata", f), decoder.Options{Backend: "metal", Quant: "int4", KVPrecision: kv, KVQuant: loadflags.CPUKV("", kv), ResidentContext: 100})
-			var r *decoder.KVRefusal
-			if errors.As(err, &r) {
+			if _, ok := errors.AsType[*decoder.KVRefusal](err); ok {
 				continue // a refused cell allocates nothing
 			}
 			if err != nil {
@@ -140,6 +138,7 @@ func TestKVDeliveredBytes_Metal(t *testing.T) {
 // block and a 4-row verify; then a batched step runs over up to three slots where the build has one. Both arms must launch the same
 // prefill attention kernels (prefillAttnRanForTest), so a case asserts which kernels it ran. A fixture with no Metal resident is
 // listed, not counted; a case a build refuses (an error) must be refused by both arms.
+// A fixture whose window the long copy cannot raise (a learned position table) takes shorter lengths that still cross a block edge.
 func TestKVPages_everyResidentFixture(t *testing.T) {
 	if _, err := CreateSystemDefaultDevice(); err != nil {
 		t.Skipf("no metal device: %v", err)
@@ -193,6 +192,13 @@ func TestKVPages_everyResidentFixture(t *testing.T) {
 				out[i] = emb(seed, i)
 			}
 			return out
+		}
+		prompt, decodeN, turn2 := prompt, decodeN, turn2
+		if r.ctxCap <= prompt+decodeN+turn2+verify { // GPT-BigCode's n_positions: a learned table, which has no rows to add
+			prompt, decodeN, turn2 = 140, 36, 40
+		}
+		if r.ctxCap <= prompt+decodeN+turn2+verify {
+			return nil, fmt.Sprintf("a resident context of %d positions, too short for the cases", r.ctxCap)
 		}
 		out := &arm{}
 		prefillAttnRanForTest = map[string]int{}
@@ -678,11 +684,18 @@ func TestKVPages_pressureFollowsD5(t *testing.T) {
 	if r.kvEvictions != 1 {
 		t.Errorf("%d idle slots released, want 1", r.kvEvictions)
 	}
-	var d *decoder.KVCopyDecline
-	if err := a.CopyKV(1, 3, 0, decoder.KVBlockRows); !errors.As(err, &d) {
+	if err := a.CopyKV(1, 3, 0, decoder.KVBlockRows); err != nil {
+		if _, ok := errors.AsType[*decoder.KVCopyDecline](err); !ok {
+			t.Errorf("a copy from the released slot 1: %v, want a KVCopyDecline", err)
+		}
+	} else {
 		t.Errorf("a copy from the released slot 1: %v, want a KVCopyDecline", err)
 	}
-	if err := a.CopyKV(2, 3, 0, share); !errors.As(err, &d) {
+	if err := a.CopyKV(2, 3, 0, share); err != nil {
+		if _, ok := errors.AsType[*decoder.KVCopyDecline](err); !ok {
+			t.Errorf("a copy of slot 2's rows to %d, past the %d it wrote: %v, want a KVCopyDecline", share, conv, err)
+		}
+	} else {
 		t.Errorf("a copy of slot 2's rows to %d, past the %d it wrote: %v, want a KVCopyDecline", share, conv, err)
 	}
 	if got := a.ReusableKVSlot(3, conv); got != conv {
@@ -740,7 +753,8 @@ func TestKVPages_pressureFollowsD5(t *testing.T) {
 	if n := a.ReusableKVSlot(0, decoder.KVBlockRows); n != 0 {
 		t.Errorf("the stopped borrower answers %d for its first block, want 0", n)
 	}
-	if err := a.CopyKV(0, 1, 0, decoder.KVBlockRows); !errors.As(err, &d) {
+	err = a.CopyKV(0, 1, 0, decoder.KVBlockRows)
+	if _, ok := errors.AsType[*decoder.KVCopyDecline](err); !ok {
 		t.Errorf("a copy from the stopped borrower's first block: %v, want a KVCopyDecline", err)
 	}
 	if _, err := kvCapPrefill(m, a, 0, grow[need:need+64], need); !errors.Is(err, decoder.ErrKVPoolFull) {
@@ -1382,11 +1396,18 @@ func TestKVPages_truncationReleasesTheTail(t *testing.T) {
 	if held, used := r.kvHeld(0), r.kvBlocksInUse(); held != 2 || used != 2 {
 		t.Errorf("after a write ends slot 0's 640 rows at 120 it holds %d blocks and the pool %d; want 2 and 2", held, used)
 	}
-	var d *decoder.KVCopyDecline
-	if err := a.CopyKV(0, 1, 0, 640); !errors.As(err, &d) {
+	if err := a.CopyKV(0, 1, 0, 640); err != nil {
+		if _, ok := errors.AsType[*decoder.KVCopyDecline](err); !ok {
+			t.Errorf("a copy of 640 rows from a slot that holds 120: %v, want a KVCopyDecline", err)
+		}
+	} else {
 		t.Errorf("a copy of 640 rows from a slot that holds 120: %v, want a KVCopyDecline", err)
 	}
-	if err := a.CopyKV(0, 1, 64, 128); !errors.As(err, &d) {
+	if err := a.CopyKV(0, 1, 64, 128); err != nil {
+		if _, ok := errors.AsType[*decoder.KVCopyDecline](err); !ok {
+			t.Errorf("a copy from 64 into a slot that holds nothing: %v, want a KVCopyDecline", err)
+		}
+	} else {
 		t.Errorf("a copy from 64 into a slot that holds nothing: %v, want a KVCopyDecline", err)
 	}
 	bind(2)
@@ -1984,8 +2005,7 @@ func kvWinRun(t *testing.T, dir string, sc kvWinScenario) (res kvWinResult) {
 	if sc.copyKV {
 		cut := end / decoder.KVBlockRows * decoder.KVBlockRows
 		if err := a.CopyKV(0, 1, 0, cut); err != nil {
-			var decline *decoder.KVCopyDecline
-			if errors.As(err, &decline) { // a recurrent or MLA model, or a source the pool released: not a case for this fixture
+			if _, ok := errors.AsType[*decoder.KVCopyDecline](err); ok { // a recurrent or MLA model, or a source the pool released: not a case for this fixture
 				return res
 			}
 			t.Fatalf("CopyKV: %v", err)
@@ -2288,7 +2308,7 @@ func TestKVWindow_gemma3PricingTable(t *testing.T) {
 		t.Skipf("no metal device: %v", err)
 	}
 	home, _ := os.UserHomeDir()
-	for _, name := range []string{"gemma3-1b-q4_k_m.int4.metal.v17.giw", "gemma-3-4b-it-gguf/gemma-3-4b-it-Q4_K_M.gguf"} {
+	for _, name := range []string{"gemma3-1b-q4_k_m.int4.metal.v19.giw", "gemma-3-4b-it-gguf/gemma-3-4b-it-Q4_K_M.gguf"} {
 		path := filepath.Join(home, "models", name)
 		if _, err := os.Stat(path); err != nil {
 			t.Logf("%s: not present", name)
@@ -2326,7 +2346,7 @@ func TestKV58_perSlotTable(t *testing.T) {
 	}
 	home, _ := os.UserHomeDir()
 	gib := func(b int64) float64 { return float64(b) / (1 << 30) }
-	for _, name := range []string{"qwen2.5-coder-1.5b-instruct-q4_k_m.int4.metal.v17.giw", "qwen2.5-7b-instruct-q4_k_m.int4.metal.v17.giw", "gemma3-1b-q4_k_m.int4.metal.v17.giw"} {
+	for _, name := range []string{"qwen2.5-coder-1.5b-instruct-q4_k_m.int4.metal.v19.giw", "qwen2.5-7b-instruct-q4_k_m.int4.metal.v19.giw", "gemma3-1b-q4_k_m.int4.metal.v19.giw"} {
 		path := filepath.Join(home, "models", name)
 		if _, err := os.Stat(path); err != nil {
 			t.Logf("%s: not present", name)
@@ -2358,7 +2378,7 @@ func TestKVWindow_gemma3RealIdentity(t *testing.T) {
 		t.Skipf("no metal device: %v", err)
 	}
 	home, _ := os.UserHomeDir()
-	path := filepath.Join(home, "models", "gemma3-1b-q4_k_m.int4.metal.v17.giw")
+	path := filepath.Join(home, "models", "gemma3-1b-q4_k_m.int4.metal.v19.giw")
 	if _, err := os.Stat(path); err != nil {
 		t.Skipf("no checkpoint at %s", path)
 	}

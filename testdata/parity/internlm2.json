@@ -5,21 +5,21 @@
     "quant"
   ],
   "own": [
-    "decoder/internlm2.go",
+    "internal/runtime/wbuild/internlm2.go",
     "decoder/internlm2_test.go",
-    "scripts/pin_internlm2_tiny.py",
-    "decoder/arch_internlm2.go"
+    "internal/runtime/families/arch_internlm2.go",
+    "decoder/config/config_llama.go"
   ],
-  "deps_hash": "sha256:7b50c056ebb75623bf62bfb50afb992253343fa48488d76544ed435f3be7eb01",
+  "deps_hash": "sha256:71ec3f55ead16b3e5783130d91c037423f294b6e1738aa2383248d95e3ab89de",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (internlm2_5-1_8b-chat, InternLM2ForCausalLM)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (internlm2_5-1_8b-chat, InternLM2ForCausalLM)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {
     "argmax_pct": 100.0,
-    "cosine_min": 1.00000,
-    "cosine_mean": 1.00000
+    "cosine_min": 1.0,
+    "cosine_mean": 1.0
   }
 }

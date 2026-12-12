@@ -7,11 +7,12 @@ import (
 	"fmt"
 	"os"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/townsendmerino/goinfer/internal/runtime/cpuengine"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
 
@@ -32,7 +33,8 @@ func newCPUDecodeAB(t *testing.T, envKey, def string, depth int) *cpuDecodeAB {
 	return newCPUDecodeABWith(t, envKey, def, depth, Options{})
 }
 
-// newCPUDecodeABWith is newCPUDecodeAB with extra load options (KVQuant, ...); Backend and Quant are always cpu and int4.
+// newCPUDecodeABWith is newCPUDecodeAB with extra load options (KVQuant, Quant, ...); Backend is always cpu, and Quant is int4
+// unless extra sets one.
 func newCPUDecodeABWith(t *testing.T, envKey, def string, depth int, extra Options) *cpuDecodeAB {
 	t.Helper()
 	if os.Getenv("GOINFER_HEAVY_TESTS") == "" {
@@ -48,7 +50,10 @@ func newCPUDecodeABWith(t *testing.T, envKey, def string, depth int, extra Optio
 	prev := decodeTiming
 	decodeTiming = true
 	t.Cleanup(func() { decodeTiming = prev })
-	extra.Backend, extra.Quant = "cpu", "int4"
+	extra.Backend = "cpu"
+	if extra.Quant == "" {
+		extra.Quant = "int4"
+	}
 	m, err := Load(path, extra)
 	if err != nil {
 		t.Fatalf("load: %v", err)
@@ -118,7 +123,7 @@ func (h *cpuDecodeAB) run(name string, pairs int, set func(on bool)) (median flo
 		h.t.Logf("%s pair %d: ON %.2f | OFF %.2f ms/tok | ON is %.3fx faster", name, p, on, off, off/on)
 	}
 	set(false)
-	sort.Float64s(ratios)
+	slices.Sort(ratios)
 	median = ratios[len(ratios)/2]
 	h.t.Logf("%s: mean ON %.2f OFF %.2f ms/tok | paired median %.3fx (min %.3f max %.3f, n=%d)",
 		name, sumOn/float64(pairs), sumOff/float64(pairs), median, ratios[0], ratios[len(ratios)-1], pairs)
@@ -204,7 +209,7 @@ func logitsBitIdentical(t *testing.T, name string, set func(on bool)) {
 				set(on)
 				var steps [][]float32
 				sp := SamplingParams{Temperature: 0, LogitProcessor: func(_ []int, logits []float32) {
-					steps = append(steps, append([]float32(nil), logits...))
+					steps = append(steps, slices.Clone(logits))
 				}}
 				out, g := h.m.Generate(context.Background(), h.ids, 48, sp)
 				for range out {
@@ -343,6 +348,56 @@ func pairAB(t *testing.T, name string, a, b *cpuDecodeAB, pairs int) {
 		ratios = append(ratios, mb/ma)
 		fmt.Fprintf(os.Stderr, "[%s] pair %d: a %.2f | b %.2f ms/tok | b/a %.4f\n", name, p, ma, mb, mb/ma)
 	}
-	sort.Float64s(ratios)
+	slices.Sort(ratios)
 	fmt.Fprintf(os.Stderr, "[%s] median b/a %.4f (min %.4f max %.4f, n=%d)\n", name, ratios[len(ratios)/2], ratios[0], ratios[len(ratios)-1], pairs)
+}
+
+// setDecodeAttnHeads is the KS5(a) arms: on is the default decode head fan-out (one worker per head where
+// cpuengine.DecodeAttnOneHeadPerWorker is on), off is MaxAttnWorkers, the cap before it.
+func setDecodeAttnHeads(t *testing.T) func(on bool) {
+	t.Cleanup(func() { cpuengine.SetDecodeAttnWorkersForTest(0) })
+	return func(on bool) {
+		if on {
+			cpuengine.SetDecodeAttnWorkersForTest(0)
+		} else {
+			cpuengine.SetDecodeAttnWorkersForTest(cpuengine.MaxAttnWorkers)
+		}
+	}
+}
+
+// TestCPURoofline_decodeAttnHeads_logitsBitIdentical checks that the decode head fan-out width changes no logit: every head is
+// computed whole by one worker at any width.
+//
+//	GOINFER_HEAVY_TESTS=1 GOINFER_NO_FIT_GUARD=1 go test -tags goinfer_testhooks ./decoder/ -run TestCPURoofline_decodeAttnHeads_logitsBitIdentical -v -count=1 -timeout 30m
+func TestCPURoofline_decodeAttnHeads_logitsBitIdentical(t *testing.T) {
+	logitsBitIdentical(t, "one head per worker", setDecodeAttnHeads(t))
+}
+
+// TestCPURoofline_decodeAttnHeadsAB is KS5(a)'s in-process A/B (goinfer-notes tasks/task-cpu-kernel-speed-2026-12.md, § "KS5"):
+// the default decode head fan-out against MaxAttnWorkers, 5 interleaved pairs on one loaded model, the 0.5B and 1.5B at depths 128
+// and 3,900 and phi3-mini (q4k) at 128. KS5_CELLS narrows it (comma-separated model@depth).
+//
+//	GOINFER_HEAVY_TESTS=1 GOINFER_NO_FIT_GUARD=1 go test -tags goinfer_testhooks ./decoder/ -run TestCPURoofline_decodeAttnHeadsAB -v -count=1 -timeout 90m
+func TestCPURoofline_decodeAttnHeadsAB(t *testing.T) {
+	set := setDecodeAttnHeads(t)
+	sel := os.Getenv("KS5_CELLS")
+	for _, c := range []struct {
+		name, env, def, quant string
+		depth                 int
+	}{
+		{"0.5B", "GOINFER_CPU_MODEL_05B", "$HOME/models/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf", "int4", 128},
+		{"0.5B", "GOINFER_CPU_MODEL_05B", "$HOME/models/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf", "int4", 3900},
+		{"1.5B", "GOINFER_CPU_MODEL", "$HOME/models/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf", "int4", 128},
+		{"1.5B", "GOINFER_CPU_MODEL", "$HOME/models/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf", "int4", 3900},
+		{"phi3-mini", "GOINFER_CPU_MODEL_PHI3", "$HOME/models/phi3-mini-4k-gguf/Phi-3-mini-4k-instruct-q4.gguf", "q4k", 128},
+	} {
+		cell := fmt.Sprintf("%s@%d", c.name, c.depth)
+		if sel != "" && !strings.Contains(","+sel+",", ","+cell+",") {
+			continue
+		}
+		t.Run(cell, func(t *testing.T) {
+			h := newCPUDecodeABWith(t, c.env, c.def, c.depth, Options{Quant: c.quant})
+			h.run("decode heads, one per worker vs "+fmt.Sprint(cpuengine.MaxAttnWorkers)+" ("+cell+")", 5, set)
+		})
+	}
 }

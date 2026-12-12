@@ -8,14 +8,24 @@ import (
 	"testing"
 	"time"
 
+	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/giw"
 )
 
 // writeTinyGIW writes a small real .giw bundle and returns its path.
 func writeTinyGIW(t *testing.T) string {
 	t.Helper()
+	return writeTinyGIWWith(t, nil)
+}
+
+// writeTinyGIWWith is writeTinyGIW with edit applied to the weights (their Cfg, say) before they are written; edit may be nil.
+func writeTinyGIWWith(t *testing.T, edit func(*darch.Weights)) string {
+	t.Helper()
 	raw, _, _, _ := tinyNormRopeGGUF("llama")
 	w := loadTinyGGUFWeights(t, raw, "llama")
+	if edit != nil {
+		edit(w)
+	}
 	out := filepath.Join(t.TempDir(), "verify.giw")
 	f, err := os.Create(out)
 	if err != nil {
@@ -53,14 +63,14 @@ func corruptWeightByte(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	embedding := r.weightMat()
-	if r.err != nil {
-		t.Fatal(r.err)
+	embedding := r.WeightMat()
+	if r.Err != nil {
+		t.Fatal(r.Err)
 	}
 	if _, ok := embedding.F32(); !ok {
 		t.Fatal("corruption fixture needs f32 embeddings")
 	}
-	weights[r.off-4] ^= 0xFF // low byte of the last embedding value
+	weights[r.Off-4] ^= 0xFF // low byte of the last embedding value
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		t.Fatal(err)
 	}

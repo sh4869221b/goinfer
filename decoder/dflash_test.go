@@ -3,13 +3,15 @@ package decoder
 import (
 	"encoding/json"
 	"errors"
+	"github.com/townsendmerino/goinfer/internal/runtime/blockdraft"
 	"io/fs"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 
-	"github.com/townsendmerino/aikit/embed"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 	"path/filepath"
 	"strings"
 
@@ -21,7 +23,7 @@ import (
 // acceptance measurement (a structurally-correct-looking head can sit at alpha~0.3 for weeks when nothing compares it
 // to the reference at the tensor level).
 //
-// The fixture is the reference's own output, not a reimplementation of it: scripts/pin_dflash_trace.py runs
+// The fixture is the reference's own output, not a reimplementation of it: the dflash_trace pin script (refforward's docs/anchors.md) runs
 // z-lab/Qwen3-4B-DFlash-b16's shipped dflash.py (unmodified, MIT) and dumps the drafter's INPUTS (fused_context,
 // block_in) alongside every layer output. So this test feeds the reference's inputs to our forward and compares layer
 // by layer: a mismatch localizes to a layer instead of surfacing as "the logits are wrong".
@@ -67,7 +69,7 @@ func TestDFlash_referenceParity(t *testing.T) {
 	dir := assetPath(t, "GOINFER_DFLASH_F32")
 	raw, err := os.ReadFile(dflashGoldenPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no golden at %s — run scripts/pin_dflash_trace.py", dflashGoldenPath)
+		t.Skipf("no golden at %s — the dflash_trace pin script (refforward's docs/anchors.md)", dflashGoldenPath)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -76,9 +78,9 @@ func TestDFlash_referenceParity(t *testing.T) {
 	if err := json.Unmarshal(raw, &g); err != nil {
 		t.Fatalf("parse golden: %v", err)
 	}
-	ref, err := embed.OpenSafetensorsMmap(dflashRefPath)
+	ref, err := safetensors.OpenSafetensorsMmap(dflashRefPath)
 	if err != nil {
-		t.Skipf("no reference tensors at %s (%v) — run scripts/pin_dflash_trace.py", dflashRefPath, err)
+		t.Skipf("no reference tensors at %s (%v) — the dflash_trace pin script (refforward's docs/anchors.md)", dflashRefPath, err)
 	}
 	defer ref.Close()
 
@@ -104,8 +106,8 @@ func TestDFlash_referenceParity(t *testing.T) {
 	for _, tr := range g.Traces {
 		t.Run(tr.Name, func(t *testing.T) {
 			ctxLen := tr.Tensors["fused_context"].Shape[0]
-			fused := readRows(t, ref, tr.Name+"/fused_context", ctxLen, d.hidden)
-			blockIn := readRows(t, ref, tr.Name+"/block_in", tr.BlockSize, d.hidden)
+			fused := readRows(t, ref, tr.Name+"/fused_context", ctxLen, d.DrafterGeometry().Hidden)
+			blockIn := readRows(t, ref, tr.Name+"/block_in", tr.BlockSize, d.DrafterGeometry().Hidden)
 
 			// Run the trunk layer by layer so a mismatch names its layer. Mirrors
 			// DraftBlockCtx, which is what production calls — including the context
@@ -114,11 +116,11 @@ func TestDFlash_referenceParity(t *testing.T) {
 			d.ExtendContext(be, cctx, fused)
 			h := make([][]float32, len(blockIn))
 			for i, row := range blockIn {
-				h[i] = append([]float32(nil), row...)
+				h[i] = slices.Clone(row)
 			}
-			for li := range d.layers {
-				d.layer(be, &d.layers[li], cctx.k[li], cctx.v[li], h)
-				want := readRows(t, ref, tr.Name+"/layer_out."+strconv.Itoa(li), tr.BlockSize, d.hidden)
+			for li := range d.DrafterGeometry().Layers {
+				blockdraft.RunLayer(&d.BlockTrunk, be, li, cctx, h)
+				want := readRows(t, ref, tr.Name+"/layer_out."+strconv.Itoa(li), tr.BlockSize, d.DrafterGeometry().Hidden)
 				cos, maxAbs := compareRows(h, want)
 				t.Logf("layer_out.%d: cosine %.8f maxAbs %.3e", li, cos, maxAbs)
 				if cos < 1-1e-5 {
@@ -132,7 +134,7 @@ func TestDFlash_referenceParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DraftBlock: %v", err)
 			}
-			want := readRows(t, ref, tr.Name+"/trunk_out", tr.BlockSize, d.hidden)
+			want := readRows(t, ref, tr.Name+"/trunk_out", tr.BlockSize, d.DrafterGeometry().Hidden)
 			cos, maxAbs := compareRows(out, want)
 			t.Logf("trunk_out: cosine %.8f maxAbs %.3e (ctx=%d block=%d)", cos, maxAbs, ctxLen, tr.BlockSize)
 			if cos < 1-1e-5 {
@@ -143,7 +145,7 @@ func TestDFlash_referenceParity(t *testing.T) {
 }
 
 // readRows loads a [rows, cols] f32 tensor from the reference dump as row slices.
-func readRows(t *testing.T, st *embed.SafetensorsFile, name string, rows, cols int) [][]float32 {
+func readRows(t *testing.T, st *safetensors.SafetensorsFile, name string, rows, cols int) [][]float32 {
 	t.Helper()
 	flat, err := st.TensorF32(name, rows, cols)
 	if err != nil {
@@ -189,7 +191,7 @@ func TestDFlash_targetEndToEnd(t *testing.T) {
 	tdir := assetPath(t, "GOINFER_QWEN3_4B")
 	raw, err := os.ReadFile(dflashGoldenPath)
 	if err != nil {
-		t.Skipf("no golden (%v) — run scripts/pin_dflash_trace.py", err)
+		t.Skipf("no golden (%v) — the dflash_trace pin script (refforward's docs/anchors.md)", err)
 	}
 	var g dflashGolden
 	if err := json.Unmarshal(raw, &g); err != nil {
@@ -206,8 +208,8 @@ func TestDFlash_targetEndToEnd(t *testing.T) {
 		t.Fatalf("Load(%s): %v", tdir, err)
 	}
 	defer m.Close()
-	if m.w.arch.HiddenDim != d.hidden {
-		t.Fatalf("target hidden %d != drafter hidden %d", m.w.arch.HiddenDim, d.hidden)
+	if m.w.Arch.HiddenDim != d.DrafterGeometry().Hidden {
+		t.Fatalf("target hidden %d != drafter hidden %d", m.w.Arch.HiddenDim, d.DrafterGeometry().Hidden)
 	}
 
 	for _, tr := range g.Traces {
@@ -222,7 +224,7 @@ func TestDFlash_targetEndToEnd(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ForwardCapture: %v", err)
 				}
-				row := make([]float32, 0, len(hidden)*d.hidden)
+				row := make([]float32, 0, len(hidden)*d.DrafterGeometry().Hidden)
 				for _, h := range hidden {
 					row = append(row, h...)
 				}

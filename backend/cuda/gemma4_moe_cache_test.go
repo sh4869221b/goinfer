@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/townsendmerino/goinfer/decoder"
@@ -20,7 +21,7 @@ func loadG4MoECache(t *testing.T, dir string, cache bool) (*decoder.Model, decod
 	// are not, so a stray `git add` of the directory makes it "exist" in CI with no model in it —
 	// and a dir-only guard then skips nothing and Fatalfs on the load instead.
 	if _, err := os.Stat(filepath.Join(dir, "model.safetensors")); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no fixture weights (%s/model.safetensors) — run scripts/pin_gemma4_moe_scaled.py", dir)
+		t.Skipf("no fixture weights (%s/model.safetensors) — its generator was removed and is in git history", dir)
 	}
 	t.Setenv("GOINFER_GEMMA4_RESIDENT", "1")
 	if cache {
@@ -43,7 +44,7 @@ func loadG4MoECache(t *testing.T, dir string, cache bool) (*decoder.Model, decod
 			"If cache=false: this gate needs BOTH arms resident, so the fixture's ENTIRE expert stack "+
 			"must fit VRAM — it is the control arm, not the streaming one. A model that only runs WITH "+
 			"the cache (the real 26B) can never satisfy it; use testdata/gemma4-moe-scaled, which is "+
-			"sized so both arms fit (see scripts/pin_gemma4_moe_scaled.py). The runtime prints the "+
+			"sized so both arms fit. The runtime prints the "+
 			"decline reason unconditionally — check stderr above for the actual cause.", cache)
 	}
 	// TAUTOLOGY GUARD, the sibling of the one in gemma4_graphs_test.go and added for the same
@@ -86,7 +87,7 @@ func cacheBitExact(t *testing.T, dir string) {
 			if err != nil {
 				t.Fatalf("forward pos %d (cache=%v): %v", i, cache, err)
 			}
-			out[i] = append([]float32(nil), l...)
+			out[i] = slices.Clone(l)
 		}
 		return out
 	}
@@ -164,7 +165,7 @@ func TestGemma4MoE_cacheResizeBitExact_tiny(t *testing.T) {
 			if err != nil {
 				t.Fatalf("resident forward pos %d: %v", i, err)
 			}
-			out[i] = append([]float32(nil), l...)
+			out[i] = slices.Clone(l)
 		}
 		return out
 	}()

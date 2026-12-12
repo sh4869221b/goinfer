@@ -1,12 +1,9 @@
 package main
 
 import (
-	"flag"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -226,51 +223,151 @@ func TestHeavyPartition_cudaTreeFitsTheTable(t *testing.T) {
 	}
 }
 
-func TestParseProcStat(t *testing.T) {
-	name, ppid, ok := parseProcStat("4242 (we(ird) name.test) S 17 4242 4242 0 -1")
-	if !ok || name != "we(ird) name.test" || ppid != 17 {
-		t.Errorf("parseProcStat: %q %d %v", name, ppid, ok)
+// The shared group runs only tests that reach a heavy check (Francis, 2026-11-23): a test with none runs in the parity cell,
+// which runs the whole package, so running it in small too pays for it twice. A drain- or fresh-process-marked test stays,
+// since the tier reconciles its skip token there; a test in a family group is not affected.
+func TestHeavyMainGroups_aTestWithNoHeavyCheckRunsOnlyInTheParityCell(t *testing.T) {
+	refs := map[string][]string{
+		"TestTinyNoHeavy":  {"../../testdata/llama-tiny"},
+		"TestTinyHeavy":    {"../../testdata/llama-tiny", "GOINFER_HEAVY_TESTS"},
+		"TestRequireHeavy": {"qwen2.5-coder-1.5b-instruct-q4_k_m.gguf", heavyGateMark},
+		"TestDrainNoHeavy": {"../../testdata/llama-tiny"},
+		"TestIsoNoHeavy":   nil,
+		"TestBigNoHeavy":   {"gemma4-26b-int4.giw"},
+		"TestNothingAtAll": nil,
+	}
+	var listed []string
+	for k := range refs {
+		listed = append(listed, k)
+	}
+	slices.Sort(listed)
+	groups, parityOnly, problems := heavyMainGroups(listed, refs, nil, []string{"TestDrainNoHeavy", "TestIsoNoHeavy"})
+	if len(problems) > 0 {
+		t.Fatalf("problems: %v", problems)
+	}
+	owner := map[string]string{}
+	for _, g := range groups {
+		re := regexp.MustCompile(g.Run)
+		for _, n := range g.Tests {
+			owner[n] = g.Label
+		}
+		for _, n := range listed {
+			if re.MatchString(n) != slices.Contains(g.Tests, n) {
+				t.Errorf("%s's pattern matches %s: %v, but owning it: %v", g.Label, n, re.MatchString(n), slices.Contains(g.Tests, n))
+			}
+		}
+	}
+	want := map[string]string{"TestTinyHeavy": "small", "TestRequireHeavy": "small", "TestDrainNoHeavy": "small",
+		"TestIsoNoHeavy": "small", "TestBigNoHeavy": "gemma4-26b"}
+	for n, g := range want {
+		if owner[n] != g {
+			t.Errorf("%s: in %q, want %q", n, owner[n], g)
+		}
+	}
+	if w := []string{"TestNothingAtAll", "TestTinyNoHeavy"}; !slices.Equal(parityOnly, w) {
+		t.Errorf("parity-only %v, want %v", parityOnly, w)
+	}
+	for _, n := range parityOnly {
+		if owner[n] != "" {
+			t.Errorf("%s is parity-only and also in %s", n, owner[n])
+		}
 	}
 }
 
-// The sampler finds a .test binary that is a grandchild of the process it is given, as `go test`'s binary is of `go`.
-func TestProcSampler_findsTheTestBinaryUnderItsParent(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("reads /proc")
-	}
-	// The grandchild is this test binary, already named "<pkg>.test", re-run into TestProcSampler_helperSleeps. A copy of a system
-	// binary under a .test name is not a stand-in: a multi-call coreutils (uutils, busybox) picks its utility from argv[0] and exits.
-	bin, err := os.Executable()
-	if err != nil {
-		t.Skip(err)
-	}
-	if !strings.HasSuffix(filepath.Base(bin), ".test") {
-		t.Skipf("test binary %s is not named .test", bin)
-	}
-	old := procSamplePeriod
-	procSamplePeriod = 20 * time.Millisecond
-	t.Cleanup(func() { procSamplePeriod = old })
-	cmd := exec.Command("sh", "-c", `"$0" -test.run='^TestProcSampler_helperSleeps$' -procsampler.helper; true`, bin)
-	if err := cmd.Start(); err != nil {
+// A call to testgate.RequireHeavy is a heavy check as much as the variable's name in a literal, through a helper too.
+func TestReachableLiterals_aRequireHeavyCallIsAHeavyCheck(t *testing.T) {
+	dir := t.TempDir()
+	// The fixture's lines are indented so a line-anchored scan of this file (cmd/repotool's touched scan) does not read its
+	// functions as this file's own; the Go parser does not care.
+	src := `	package cuda
+
+	import (
+		"testing"
+
+		"github.com/townsendmerino/goinfer/internal/testgate"
+	)
+
+	func needsModel(t *testing.T) { testgate.RequireHeavy(t) }
+
+	func TestDirect(t *testing.T) { testgate.RequireHeavy(t) }
+	func TestHelper(t *testing.T) { needsModel(t) }
+	func TestNone(t *testing.T)   { _ = "../../testdata/llama-tiny" }
+`
+	if err := os.WriteFile(filepath.Join(dir, "x_test.go"), []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stop := startProcSampler(cmd.Process.Pid, func() (string, time.Duration, bool) { return "TestFake/sub", 0, true })
-	_ = cmd.Wait()
-	p := stop()
-	if p.Samples == 0 || p.HWMKB == 0 || p.PID == cmd.Process.Pid {
-		t.Fatalf("sampled %+v; want the grandchild's VmHWM", p)
+	refs, err := testReachableLiterals(dir, nil, filepath.Join(dir, "no-assets.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if p.ByTest["TestFake"] == 0 || len(p.ByTest) != 1 {
-		t.Errorf("attribution %v; want the top-level test only", p.ByTest)
+	for n, want := range map[string]bool{"TestDirect": true, "TestHelper": true, "TestNone": false} {
+		if got := reachesHeavyCheck(refs[n]); got != want {
+			t.Errorf("%s: reaches a heavy check %v, want %v (literals %q)", n, got, want, refs[n])
+		}
 	}
 }
 
-var procSamplerHelper = flag.Bool("procsampler.helper", false, "run TestProcSampler_helperSleeps as the sampler test's grandchild")
-
-// TestProcSampler_helperSleeps is the grandchild TestProcSampler_findsTheTestBinaryUnderItsParent samples: it lives a second.
-func TestProcSampler_helperSleeps(t *testing.T) {
-	if !*procSamplerHelper {
-		t.Skip("only as TestProcSampler_findsTheTestBinaryUnderItsParent's grandchild")
+// A heavy main-group process over its budget fails the tier, naming the process, its wall and its budget; one at the budget
+// passes. A record without a budget (written before the budget existed) grades none.
+func TestGradeHeavyBudget_aProcessOverTwentyMinutesFails(t *testing.T) {
+	in := heavyInput{BudgetS: 1200}
+	v, bad := gradeHeavyBudget("gemma4-26b", 1201, in)
+	if !bad || v.State != groupFail {
+		t.Fatalf("1,201 s against 1,200: bad %v, state %v; want a failure", bad, v.State)
 	}
-	time.Sleep(time.Second)
+	for _, want := range []string{"gemma4-26b", "1201s", "1200s"} {
+		if !strings.Contains(v.Line, want) {
+			t.Errorf("the failure %q does not name %q", v.Line, want)
+		}
+	}
+	if _, bad := gradeHeavyBudget("gemma4-26b", 1200, in); bad {
+		t.Error("a process at exactly its budget failed")
+	}
+	if _, bad := gradeHeavyBudget("gemma4-26b", 99999, heavyInput{}); bad {
+		t.Error("a record with no budget recorded failed a process")
+	}
+}
+
+// The tree's table: 20 minutes per process, and small excepted at 60 (Francis, 2026-11-23), so small at 59 minutes passes
+// and at 61 fails.
+func TestHeavyBudgets_theTreesTable(t *testing.T) {
+	base, except, err := heavyBudgets(heavyProcessBudget, heavyBudgetExceptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base != 20*60 {
+		t.Errorf("the per-process budget is %d s, want 1,200", base)
+	}
+	in := heavyInput{BudgetS: base, BudgetExceptS: except}
+	if _, bad := gradeHeavyBudget(heavySmallGroup, 59*60, in); bad {
+		t.Error("small at 59 minutes failed its 60-minute exception")
+	}
+	if _, bad := gradeHeavyBudget(heavySmallGroup, 61*60, in); !bad {
+		t.Error("small at 61 minutes passed its 60-minute exception")
+	}
+	if _, bad := gradeHeavyBudget("qwen3-4b", 21*60, in); !bad {
+		t.Error("a process without an exception passed at 21 minutes")
+	}
+}
+
+// An exception must say why it exists and when it is reviewed, or the table is refused and the tier does not run.
+func TestHeavyBudgets_refusesAnExceptionWithoutAReason(t *testing.T) {
+	for name, exc := range map[string]heavyBudgetException{
+		"no reason": {Group: heavySmallGroup, Budget: time.Hour, Review: "the next heavy run"},
+		"no review": {Group: heavySmallGroup, Budget: time.Hour, Reason: "too big"},
+		"no budget": {Group: heavySmallGroup, Reason: "too big", Review: "the next heavy run"},
+		"no group":  {Budget: time.Hour, Reason: "too big", Review: "the next heavy run"},
+	} {
+		if _, _, err := heavyBudgets(20*time.Minute, []heavyBudgetException{exc}); err == nil {
+			t.Errorf("%s: an exception %+v was accepted", name, exc)
+		}
+	}
+	two := heavyBudgetException{Group: heavySmallGroup, Budget: time.Hour, Reason: "r", Review: "v"}
+	if _, _, err := heavyBudgets(20*time.Minute, []heavyBudgetException{two, two}); err == nil {
+		t.Error("two exceptions for one group were accepted")
+	}
+	in := heavyInput{Total: 1, Kernels: 1, Drain: []string{"TestD"}, BudgetErr: "small: no reason"}
+	if vs, run := gradeHeavyStart(in); run || !slices.ContainsFunc(vs, func(v groupVerdict) bool { return v.State == groupFail }) {
+		t.Errorf("a refused budget table: run %v, verdicts %+v; want a failure and no run", run, vs)
+	}
 }

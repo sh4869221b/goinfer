@@ -5,17 +5,18 @@
     "quant"
   ],
   "own": [
-    "decoder/gemma12.go"
+    "internal/runtime/families/gemma12.go",
+    "decoder/config/config_gemma12.go"
   ],
   "programs": [
     "testdata/gemma2-hd-tiny",
     "testdata/gemma2-tiny"
   ],
-  "deps_hash": "sha256:b6b6bbb1cc19a7482e75e9b62bf6d81c7c29077198dd0c911b6c626f996bf501",
+  "deps_hash": "sha256:37e5f46a07bebeedb4e8e248ff8f954b2141f729d4542782159a92d1ef1790f1",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 eager (gemma-2-2b-it; the Q8_0 GGUF also checked)",
+  "validated_at": "9369452a6",
+  "date": "2026-12-05",
+  "reference": "refforward float64 (gemma-2-2b-it; the Q8_0 GGUF also checked)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

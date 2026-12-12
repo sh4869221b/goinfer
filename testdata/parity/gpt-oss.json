@@ -6,14 +6,15 @@
     "moe"
   ],
   "own": [
-    "decoder/forward_gptoss.go",
+    "internal/runtime/cpuengine/forward_gptoss.go",
     "decoder/gptoss120_test.go",
-    "decoder/gptoss_safetensors.go",
+    "internal/runtime/wbuild/gptoss_safetensors.go",
     "decoder/gptoss_safetensors_test.go",
-    "decoder/arch_gpt_oss.go",
-    "decoder/gguf_build_gptoss.go"
+    "internal/runtime/families/arch_gpt_oss.go",
+    "internal/runtime/wbuild/gguf_build_gptoss.go",
+    "decoder/config/config_gptoss.go"
   ],
-  "deps_hash": "sha256:671b40c2eea7fd76bf60fc1514b21eedac97a9ad64a52e29b23bec717b796f92",
+  "deps_hash": "sha256:e4a367153a6d136fbc1e277f7590ae536dcc0b17ece9b200908e3dad5055fa12",
   "status": "validated",
   "validated_at": "960ef65a7",
   "date": "2026-10-26",

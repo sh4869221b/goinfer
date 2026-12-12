@@ -8,6 +8,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/townsendmerino/goinfer/internal/runtime/rope"
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
@@ -18,7 +19,7 @@ import (
 // tokenizer encodes the prompt, then the generic forward (with llama3-scaled
 // RoPE, derived head_dim, tied head) reproduces HF's next-token logits.
 //
-// Regenerate:  .venv/bin/python scripts/pin_llama_forward.py testdata/llama3.2-1b llama32
+// The golden's generator, scripts/pin_llama_forward.py, was removed (git history).
 const (
 	llama32ModelDir        = "../testdata/llama3.2-1b"
 	llama32ForwardGolden   = "../testdata/llama32_forward_golden.json"
@@ -31,7 +32,7 @@ func TestLlama32_forwardParity(t *testing.T) {
 	}
 	raw, err := os.ReadFile(llama32ForwardGolden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no Llama-3.2 golden at %s — regenerate with scripts/pin_llama_forward.py", llama32ForwardGolden)
+		t.Skipf("no Llama-3.2 golden at %s — its generator was removed (see git history)", llama32ForwardGolden)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -62,13 +63,13 @@ func TestLlama32_forwardParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if m.w.arch.Name != "llama" {
-		t.Fatalf("resolved arch %q, want llama", m.w.arch.Name)
+	if m.w.Arch.Name != "llama" {
+		t.Fatalf("resolved arch %q, want llama", m.w.Arch.Name)
 	}
-	if m.w.arch.ropeScaling == nil || m.w.arch.ropeScaling.kind != ropeScaleLlama3 {
-		t.Fatalf("expected llama3 rope scaling, got %+v", m.w.arch.ropeScaling)
+	if m.w.Arch.RoPEScaling == nil || m.w.Arch.RoPEScaling.Kind != rope.ScaleLlama3 {
+		t.Fatalf("expected llama3 rope scaling, got %+v", m.w.Arch.RoPEScaling)
 	}
-	if !m.w.arch.TiedLMHead {
+	if !m.w.Arch.TiedLMHead {
 		t.Errorf("expected tied LM head for Llama-3.2-1B")
 	}
 

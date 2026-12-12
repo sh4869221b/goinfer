@@ -18,7 +18,7 @@ import (
 // oracle. Like the Qwen3 test it feeds the golden's HF token ids to isolate the
 // forward pass from the tokenizer.
 //
-// Regenerate:  .venv/bin/python scripts/pin_llama_forward.py
+// The golden's generator, scripts/pin_llama_forward.py, was removed (git history).
 const (
 	llamaModelDir        = "../testdata/tinyllama-1.1b"
 	llamaForwardGolden   = "../testdata/llama_forward_golden.json"
@@ -31,7 +31,7 @@ func TestLlama_forwardParity(t *testing.T) {
 	}
 	raw, err := os.ReadFile(llamaForwardGolden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no Llama golden at %s — regenerate with scripts/pin_llama_forward.py", llamaForwardGolden)
+		t.Skipf("no Llama golden at %s — its generator was removed (see git history)", llamaForwardGolden)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -48,17 +48,17 @@ func TestLlama_forwardParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if m.w.arch.Name != "llama" {
-		t.Fatalf("resolved arch %q, want llama", m.w.arch.Name)
+	if m.w.Arch.Name != "llama" {
+		t.Fatalf("resolved arch %q, want llama", m.w.Arch.Name)
 	}
-	if m.w.arch.TiedLMHead {
+	if m.w.Arch.TiedLMHead {
 		t.Errorf("expected untied LM head for TinyLlama (lm_head.weight present)")
 	}
-	if m.w.arch.QKNorm {
+	if m.w.Arch.QKNorm {
 		t.Errorf("Llama must not use QK-norm")
 	}
-	if m.w.arch.HeadDim != 64 { // derived: hidden 2048 / 32 heads
-		t.Errorf("HeadDim = %d, want 64 (derived from hidden/heads)", m.w.arch.HeadDim)
+	if m.w.Arch.HeadDim != 64 { // derived: hidden 2048 / 32 heads
+		t.Errorf("HeadDim = %d, want 64 (derived from hidden/heads)", m.w.Arch.HeadDim)
 	}
 
 	cache := m.NewCache(len(g.IDs))

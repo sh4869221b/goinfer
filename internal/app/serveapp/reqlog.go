@@ -9,14 +9,13 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/townsendmerino/goinfer/chat"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/app/serveapp/carriedids"
 )
 
 // -log-requests: one line per generation request on stderr: route, model, status, prompt and completion tokens, time to first
@@ -107,7 +106,7 @@ func (t *reqTrace) generated(lm *loadedModel, gr genRequest, rep *genReport, ids
 			t.ckptSaved, t.ckptSave = rep.CheckpointSaved, rep.CheckpointSave
 			t.ckptRestored, t.ckptRestore, t.ckptDeclined = rep.CheckpointRestored, rep.CheckpointRestore, rep.CheckpointDeclined
 			if lm.model != nil {
-				t.kv = lm.mdl().KVDelivered()
+				t.kv = lm.model.KVDelivered()
 			}
 		}
 	}
@@ -149,31 +148,10 @@ func b2i(b bool) int {
 	return 0
 }
 
-// canonicalIDs reports whether ids are, run by run between added tokens, the tokenizer's own encoding of their text.
+// canonicalIDs reports whether ids are, run by run between added tokens, the tokenizer's own encoding of their text
+// with special tokens recognized (carriedids.Canonical).
 func canonicalIDs(lm *loadedModel, ids []int) bool {
-	if lm.tk == nil {
-		return true
-	}
-	for i := 0; i < len(ids); {
-		if lm.tk.IsAdded(ids[i]) {
-			i++
-			continue
-		}
-		j := i
-		for j < len(ids) && !lm.tk.IsAdded(ids[j]) {
-			j++
-		}
-		text, err := lm.tk.DecodeContinuation(ids[i:j])
-		if err != nil {
-			return false
-		}
-		enc, err := lm.tk.EncodeSegments([]chat.Segment{{Text: text}}, false)
-		if err != nil || !slices.Equal(enc, ids[i:j]) {
-			return false
-		}
-		i = j
-	}
-	return true
+	return carriedids.Canonical(lm.tk, ids)
 }
 
 // tokenIDLog is --log-token-ids' file: one JSON line per generation, appended under a lock.
@@ -298,7 +276,7 @@ func (t *reqTrace) line(route string, status int, end time.Time) string {
 	}
 	ids := "ids=- ids_fallback=-"
 	if t.idsSeen {
-		ids = t.ids.fields()
+		ids = t.ids.Fields()
 	}
 	line := fmt.Sprintf("request: %s model=%s status=%d prompt_tokens=%s completion_tokens=%s ttft=%s total=%dms reused=%s slot=%s div=%s canon=%s %s",
 		route, model, status, prompt, completion, ttft, end.Sub(t.start).Milliseconds(), reused, slot, div, canon, ids)

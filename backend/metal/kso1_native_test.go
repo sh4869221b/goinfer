@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	"github.com/townsendmerino/goinfer/chat"
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem/probe"
@@ -682,7 +682,7 @@ func TestKSO1_towardTheFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		cc := mc.NewCache(len(ids) + g3NewTokens)
-		seq := append([]int(nil), ids...)
+		seq := slices.Clone(ids)
 		var po, pn float64
 		for i := 0; i < len(ids)+g3NewTokens-1; i++ {
 			cl, err := mc.ForwardForTest(seq[i], cc)

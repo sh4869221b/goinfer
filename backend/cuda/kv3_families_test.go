@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,7 +26,7 @@ var kv3FamilyFixtures = []string{"gemma4-dense-twogeom-tiny", "gemma4-dense-scal
 // row-batched kernels, leaves the logits and every K and V row attn_batched leaves, bit for bit, on each family. Two lever settings, as the dense gate
 // has: both off, and the tensor-core GEMM alone. The prompts span several 512-row passes.
 //
-// Plant: the unforced arm launches no row-batched group and the forced arm launches some, so the two arms are different routes; and a case whose reference
+// Plant: the reference arm, held to attn_batched, launches no row-batched group and the forced arm launches some, so the two arms are different routes; and a case whose reference
 // is mostly NaN or zero is refused, so a failed write cannot compare equal to a failed write.
 func TestKV3Families_forcedRouteEqualsAttnBatched(t *testing.T) {
 	defer func() { prefillSplitKVForceForTest = false }()
@@ -43,7 +44,9 @@ func TestKV3Families_forcedRouteEqualsAttnBatched(t *testing.T) {
 					label := fmt.Sprintf("gemm=%v n=%d", gemm, n)
 					e := g.embs(g.tokens(n, n))
 					arm := func(force bool) ([]float32, kv0KV, int) {
-						prefillSplitKVForceForTest = force
+						// the reference arm is attn_batched: a layer the folded kernels serve takes them at every depth unless held to the bound
+						prefillSplitKVForceForTest, g.r.psFold.boundOnly = force, !force
+						defer func() { g.r.psFold.boundOnly = false }()
 						g.poison(n)
 						p0 := g.r.psLaunches
 						lg := g.prefill(e, 0)
@@ -53,7 +56,7 @@ func TestKV3Families_forcedRouteEqualsAttnBatched(t *testing.T) {
 					got, gotKV, gotPS := arm(true)
 					kv3NoNaN(t, label, want, wantKV)
 					if wantPS != 0 || gotPS == 0 {
-						t.Fatalf("%s: row-batched launch groups: %d unforced (want 0), %d forced (want some)", label, wantPS, gotPS)
+						t.Fatalf("%s: row-batched launch groups: %d in the reference arm (want 0), %d forced (want some)", label, wantPS, gotPS)
 					}
 					ld, _ := kv0LogitsDiff(want, got)
 					kd, total := kv0CompareRows(wantKV, gotKV, 0, n)
@@ -92,7 +95,7 @@ func TestKV3Families_pastBoundBatchedEqualsPerToken(t *testing.T) {
 			}
 			g.poison(n)
 			t0, last := time.Now(), time.Now()
-			for i := 0; i < n-1; i++ {
+			for i := range n - 1 {
 				if err := g.r.ForwardNoLogits(e[i], i); err != nil {
 					t.Fatalf("per-token row %d: %v", i, err)
 				}
@@ -105,7 +108,7 @@ func TestKV3Families_pastBoundBatchedEqualsPerToken(t *testing.T) {
 			if err != nil {
 				t.Fatalf("per-token last row: %v", err)
 			}
-			want := append([]float32(nil), out...)
+			want := slices.Clone(out)
 			tp := time.Since(t0)
 			wantKV := g.snapshot(n)
 			kv3NoNaN(t, name, want, wantKV)
@@ -158,7 +161,7 @@ func TestKV3Families_imageBlockForcedRouteEqualsAttnImgBatched(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PrefillImageBlocksLast (force=%v): %v", force, err)
 		}
-		return append([]float32(nil), lg...), g.snapshot(lead + rows), g.r.psLaunches - p0
+		return slices.Clone(lg), g.snapshot(lead + rows), g.r.psLaunches - p0
 	}
 	want, wantKV, wantPS := arm(false)
 	got, gotKV, gotPS := arm(true)

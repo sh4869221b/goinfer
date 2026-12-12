@@ -37,6 +37,11 @@ func (s *server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	fast := s.fastRoute(r, &req.Model)
+	if fast {
+		req.ApplyFast()
+	}
+	readOnly := fast || kvReadOnlyHeader(r)
 	lm, release := s.resolveAndLock(req.Model)
 	if lm == nil {
 		s.modelNotFound(w, req.Model)
@@ -49,14 +54,14 @@ func (s *server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	ts, terr := s.resolveThink(req.think())
+	ts, terr := s.resolveThink(req.Think())
 	if terr != nil {
 		release()
 		writeErr(w, http.StatusBadRequest, terr.Error())
 		return
 	}
 	tm := lm.templateFor(ts)
-	if req.sampling.constrainsOutput() {
+	if req.Sampling.ConstrainsOutput() {
 		tm = lm.constrainedTemplate(ts)
 	}
 	jsys, jturns := messagesToTurns(req.Messages)
@@ -66,12 +71,13 @@ func (s *server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		writeServerErr(w, "encode: "+err.Error())
 		return
 	}
-	gr, err := lm.prepare(req.sampling, ids, lm.residentPath())
+	gr, err := lm.prepare(req.Sampling, ids, lm.residentPath())
 	if err != nil {
 		release()
 		writeErr(w, prepareErrStatus(err), err.Error())
 		return
 	}
+	gr.readOnly = readOnly
 	s.routeThink(lm, &gr, tm, jturns, ts, nil) // runJob streams the reasoning into the job's event log
 	if hi := s.haltState(); hi != nil {
 		release()
@@ -176,7 +182,7 @@ func (s *server) handleJobEvents(w http.ResponseWriter, r *http.Request) {
 	for {
 		events, wait, done := log.Snapshot(pos)
 		for _, e := range events {
-			ss.frame("data: %s\n\n", e)
+			_ = ss.Frame("data: %s\n\n", e)
 		}
 		pos += len(events)
 		if done {

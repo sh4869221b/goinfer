@@ -11,7 +11,7 @@ import (
 )
 
 // TestGptOssGGUF_parity gates the gpt-oss forward against an HF reference on a TINY
-// model (scripts/gptoss_tiny_golden.py). The GGUF fixture is F32 — no quant — so any
+// model (its generator, scripts/gptoss_tiny_golden.py, was removed (git history)). The GGUF fixture is F32 — no quant — so any
 // divergence is the FORWARD or the LOADER, not quant noise: the per-head attention
 // SINK in the softmax, the clamped interleaved-SwiGLU experts (+ per-expert biases),
 // the router-logit bias, the alternating sliding/full attention (seq_len 8 > window
@@ -23,13 +23,13 @@ func TestGptOssGGUF_parity(t *testing.T) {
 	const gguf = "testdata/gptoss_tiny.gguf"
 	raw, err := os.ReadFile(golden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no golden — run scripts/gptoss_tiny_golden.py")
+		t.Skipf("no golden — its generator was removed (see git history)")
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
 	}
 	if _, err := os.Stat(gguf); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no GGUF fixture at %s — run scripts/gptoss_tiny_golden.py", gguf)
+		t.Skipf("no GGUF fixture at %s — its generator was removed (see git history)", gguf)
 	}
 	var g struct {
 		InputIDs []int     `json:"input_ids"`
@@ -46,20 +46,20 @@ func TestGptOssGGUF_parity(t *testing.T) {
 	}
 	defer m.Close()
 
-	if m.w.arch.Name != "gpt-oss" {
-		t.Fatalf("arch = %q, want gpt-oss", m.w.arch.Name)
+	if m.w.Arch.Name != "gpt-oss" {
+		t.Fatalf("arch = %q, want gpt-oss", m.w.Arch.Name)
 	}
-	if m.w.arch.gptoss == nil {
+	if m.w.Arch.GPTOSS == nil {
 		t.Fatalf("gptoss params not set")
 	}
 	// The loader must populate the gpt-oss-specific weights on every layer.
 	for i := range m.w.Layers {
 		lw := &m.w.Layers[i]
-		if len(lw.AttnSinks) != m.w.arch.NumHeads {
-			t.Fatalf("layer %d AttnSinks len = %d, want %d", i, len(lw.AttnSinks), m.w.arch.NumHeads)
+		if len(lw.AttnSinks) != m.w.Arch.NumHeads {
+			t.Fatalf("layer %d AttnSinks len = %d, want %d", i, len(lw.AttnSinks), m.w.Arch.NumHeads)
 		}
-		if len(lw.RouterBias) != m.w.arch.MoE.NumExperts {
-			t.Fatalf("layer %d RouterBias len = %d, want %d", i, len(lw.RouterBias), m.w.arch.MoE.NumExperts)
+		if len(lw.RouterBias) != m.w.Arch.MoE.NumExperts {
+			t.Fatalf("layer %d RouterBias len = %d, want %d", i, len(lw.RouterBias), m.w.Arch.MoE.NumExperts)
 		}
 		if lw.Experts == nil {
 			t.Fatalf("layer %d has no experts", i)

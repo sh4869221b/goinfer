@@ -9,7 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 
@@ -31,8 +31,8 @@ import (
 // The fixture keeps hidden=2816 / moe_inter=704 / head_dim 256 local, 512 global K=V — the real
 // 26B's per-expert and per-head geometry — and shrinks only expert count and depth. Its per-group
 // weight scales are TRANSPLANTED from the real 26B (a far wider spread than random init), because a
-// fused-multiply-add defect that diverged the stream badly was invisible on uniform random weights. See
-// scripts/pin_gemma4_moe_scaled.py.
+// fused-multiply-add defect that diverged the stream badly was invisible on uniform random weights. Its
+// generator, scripts/pin_gemma4_moe_scaled.py, was removed and is in git history.
 //
 // Instruments are the calibrated pair the other scaled gates use, not a picked absolute floor:
 //
@@ -52,7 +52,7 @@ func TestGemma4MoEScaled_residentParity(t *testing.T) {
 	}
 	// Stat the WEIGHTS, not the directory (the config JSONs are not gitignored; see loadG4MoECache).
 	if _, err := os.Stat(filepath.Join(dir, "model.safetensors")); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no fixture weights (%s/model.safetensors) — run scripts/pin_gemma4_moe_scaled.py", dir)
+		t.Skipf("no fixture weights (%s/model.safetensors) — its generator was removed and is in git history", dir)
 	}
 
 	mc, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4"})
@@ -86,7 +86,7 @@ func TestGemma4MoEScaled_residentParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("cpu pos %d: %v", i, err)
 			}
-			out[i] = append([]float32(nil), l...)
+			out[i] = slices.Clone(l)
 		}
 		return out
 	}
@@ -97,7 +97,7 @@ func TestGemma4MoEScaled_residentParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("cuda pos %d: %v", i, err)
 		}
-		cuda[i] = append([]float32(nil), l...)
+		cuda[i] = slices.Clone(l)
 	}
 
 	cos := func(a, b []float32) float64 { c, _ := cosMaxAbs(a, b); return c }
@@ -180,7 +180,7 @@ func byteIdentityCensus(t *testing.T, label string, a, b [][]float32) {
 			}
 		}
 	}
-	sort.Float64s(ulps)
+	slices.Sort(ulps)
 	pick := func(q float64) float64 {
 		if len(ulps) == 0 {
 			return 0

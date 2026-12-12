@@ -3,8 +3,10 @@
 package cuda
 
 import (
+	"cmp"
 	"regexp"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"unsafe"
@@ -23,6 +25,19 @@ type pipeShim struct{ f *gc.Function }
 func rawFunc(p Pipeline) *gc.Function { return (*pipeShim)(unsafe.Pointer(&p)).f }
 
 var ptxEntry = regexp.MustCompile(`\.visible\s+\.entry\s+([A-Za-z_][A-Za-z0-9_$]*)`)
+
+var ptxTarget = regexp.MustCompile(`(?m)^\.target\s+sm_(\d+)`)
+
+// ptxTargetAbove reports whether ptx targets a compute capability newer than major.minor. Such a module does not load on the
+// device, so none of its kernels can reserve local memory there. A module with no readable target is not above anything.
+func ptxTargetAbove(ptx []byte, major, minor int) bool {
+	m := ptxTarget.FindSubmatch(ptx)
+	if m == nil {
+		return false
+	}
+	sm, err := strconv.Atoi(string(m[1]))
+	return err == nil && sm > major*10+minor
+}
 
 // ptxModules is every PTX blob goinfer embeds, DERIVED from kernels.go's //go:embed list rather than
 // hand-listed, so the census cannot miss a new production module (a hand-written list once missed
@@ -76,7 +91,15 @@ func TestKernelLocalMemoryCensus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MaxThreadsPerMultiprocessor: %v", err)
 	}
-	t.Logf("device: %d SMs x %d max threads/SM = %d resident threads", sms, maxT, sms*maxT)
+	ccMajor, err := raw.Attribute(gc.DeviceAttributeComputeCapabilityMajor)
+	if err != nil {
+		t.Fatalf("ComputeCapabilityMajor: %v", err)
+	}
+	ccMinor, err := raw.Attribute(gc.DeviceAttributeComputeCapabilityMinor)
+	if err != nil {
+		t.Fatalf("ComputeCapabilityMinor: %v", err)
+	}
+	t.Logf("device: compute %d.%d, %d SMs x %d max threads/SM = %d resident threads", ccMajor, ccMinor, sms, maxT, sms*maxT)
 
 	type row struct {
 		mod, fn   string
@@ -85,6 +108,7 @@ func TestKernelLocalMemoryCensus(t *testing.T) {
 	}
 	var rows []row
 	var total int64
+	var examined, tooNew []string
 	for _, m := range ptxModules() {
 		names := map[string]bool{}
 		for _, mm := range ptxEntry.FindAllStringSubmatch(string(m.ptx), -1) {
@@ -96,15 +120,20 @@ func TestKernelLocalMemoryCensus(t *testing.T) {
 			continue
 		}
 		mod, e := dev.CompileLibrary(m.ptx)
+		if e != nil && ptxTargetAbove(m.ptx, ccMajor, ccMinor) {
+			tooNew = append(tooNew, m.name)
+			continue
+		}
 		if e != nil {
 			t.Errorf("%s: CompileLibrary: %v", m.name, e)
 			continue
 		}
+		examined = append(examined, m.name)
 		sorted := make([]string, 0, len(names))
 		for n := range names {
 			sorted = append(sorted, n)
 		}
-		sort.Strings(sorted)
+		slices.Sort(sorted)
 		for _, n := range sorted {
 			p, e := dev.NewComputePipeline(mod, n)
 			if e != nil {
@@ -122,7 +151,7 @@ func TestKernelLocalMemoryCensus(t *testing.T) {
 		}
 	}
 
-	sort.Slice(rows, func(i, j int) bool { return rows[i].local > rows[j].local })
+	slices.SortFunc(rows, func(a, b row) int { return cmp.Compare(b.local, a.local) })
 	t.Logf("%-22s %-28s %10s %16s", "module", "kernel", "local/thr", "SMs*maxT*local")
 	nonZero := 0
 	for _, r := range rows {
@@ -134,18 +163,17 @@ func TestKernelLocalMemoryCensus(t *testing.T) {
 			float64(r.predicted)/(1<<20))
 	}
 	t.Logf("%d entry points across %d modules; %d declare per-thread local memory",
-		len(rows), len(ptxModules()), nonZero)
+		len(rows), len(examined), nonZero)
 	// DENOMINATOR, stated every run. ptxModules() is DERIVED from kernels.go's own //go:embed list
 	// (see its doc comment), not hand-maintained, so it cannot silently drop a new production module
 	// the way a hand-picked list could. Naming the modules examined still makes the set visible in the
 	// log, not just the count.
-	names := make([]string, 0, len(ptxModules()))
-	for _, m := range ptxModules() {
-		names = append(names, m.name)
+	t.Logf("EXAMINED: %d of %d module(s) in kernels.go's //go:embed list — %s",
+		len(examined), len(ptxModules()), strings.Join(examined, " "))
+	if len(tooNew) != 0 {
+		t.Logf("NOT EXAMINED: %d module(s) that target a newer compute capability than this device's %d.%d and do not load on it — %s",
+			len(tooNew), ccMajor, ccMinor, strings.Join(tooNew, " "))
 	}
-	t.Logf("EXAMINED: %d module(s) — %s. Derived straight from kernels.go's //go:embed list, so "+
-		"this line names exactly what that list currently contains.",
-		len(names), strings.Join(names, " "))
 	// Only the production embeds count: .ptx blobs embedded across cuda/*.go that no non-test file
 	// uses are variant-comparison blobs with no production path. If kernels.go's embed list ever needs
 	// independent confirmation, re-run the count (`grep -n go:embed cuda/*.go`, then which vars
@@ -166,7 +194,10 @@ func TestKernelLocalMemoryCensus(t *testing.T) {
 	// moe_route is untouched. LOCAL_SIZE_BYTES is read from the compiled shipped artifact, so it
 	// tracks the PTX rather than the source constant — MOE_MAX_E cannot change without moving it.
 	pinned := map[string]int{
-		"moe_route":       4416, // two float[MOE_MAX_E] at MOE_MAX_E=512, plus the group scratch
+		"moe_route": 4416, // two float[MOE_MAX_E] at MOE_MAX_E=512, plus the group scratch
+		// moe_rows.ptx: moe_route for a pass's rows in one launch, with moe_route's scratch a thread. It equals the maximum, so
+		// the pool the forced moe_route pays covers it (kernels.TestMoERouteRowsSharesMoERoutePool measures that).
+		"moe_route_rows":  4416,
 		"rope_kv":         32,
 		"rope_kv_batched": 32,
 		// The ragged step's twin of rope_kv_batched (prefill_batched.cu): the same 28 B cosf/sinf slow-path scratch, so the same
@@ -231,15 +262,15 @@ func TestKernelLocalMemoryCensus(t *testing.T) {
 	//
 	// route_gptoss is the one exception, and it declares more. It is bound only on gpt-oss,
 	// and backend.go forces it in the same warm-up wherever it is bound; that launch is checked below.
-	// Every other kernel runs where moe_route alone is forced, so moe_route must be the maximum of
-	// the rest.
+	// Every other kernel runs where moe_route alone is forced, so none of the rest may declare more
+	// than moe_route. One that declares exactly its bytes is covered by the same pool.
 	maxFn, maxLocal := "", -1
 	for _, r := range rows {
 		if r.fn != "route_gptoss" && r.local > maxLocal {
 			maxFn, maxLocal = r.fn, r.local
 		}
 	}
-	if maxFn != "moe_route" {
+	if maxLocal > pinned["moe_route"] {
 		t.Errorf("%s declares %d B/thread, more than moe_route's %d — cuda/backend.go forces "+
 			"moe_route before allocSlots to pay the deferred local-memory reservation, and that is "+
 			"sound only while moe_route is the maximum. Force %s there instead, or force both, and "+

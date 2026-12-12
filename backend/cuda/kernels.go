@@ -65,6 +65,11 @@ var prefillSplitKVPTX []byte
 //go:embed testdata/deltanet.ptx
 var deltaNetPTX []byte
 
+// shortConvPTX: LFM2/LFM3 gated short-convolution step + head-wise sigmoid attention output gate (shortconv.cu).
+//
+//go:embed testdata/shortconv.ptx
+var shortConvPTX []byte
+
 // gptOssActPTX: glu_quant_gptoss, gpt-oss's clamped interleaved-SwiGLU expert epilogue (per-expert biases, an asymmetric
 // clamp, an alpha-scaled sigmoid gate and a +1 on the linear branch). Everything after the activation (max-reduce,
 // symmetric int8 quant, packed store) is glu_quant's unchanged, so the down-projection GEMV consumes an identical
@@ -78,6 +83,12 @@ var gptOssActPTX []byte
 //
 //go:embed testdata/actgroup.ptx
 var actGroupPTX []byte
+
+// prefillG32PTX: the batched prefill pass's per-32 kernels (prefill_g32.cu), the M-row twins of actgroup.cu's quantizers and
+// Q4_K / Q5_K / Q6_K / int8 GEMVs, each bit-identical per row to its decode kernel. Loaded only under per-32 activations.
+//
+//go:embed testdata/prefill_g32.ptx
+var prefillG32PTX []byte
 
 // gemvRNPTX: gemv_w4a8_rn, the register-blocked batched GEMV (RN output rows per warp) that reuses each coalesced
 // activation load across RN rows. Bit-identical (per-row facc, one reduce each).
@@ -245,6 +256,12 @@ var towerBasePTX []byte
 //go:embed testdata/gemm_w4a8_mma.ptx
 var gemmMMAPTX []byte
 
+// gemmTC80PTX: gemm_w4a8_tc80, gemm_w4a8_mma's sm_80 successor (m16n8k32, staged weights, ldmatrix), in token tiles of 16, 32,
+// 48 and 64 rows. compute_80 PTX, unlike the rest of this directory: an older device fails to load it and keeps gemm_w4a8_mma.
+//
+//go:embed testdata/gemm_w4a8_tc80.ptx
+var gemmTC80PTX []byte
+
 // moePTX: sparse mixture-of-experts — moe_route (on-GPU router), gemv_f32_a8 (the f32 router
 // projection), gemv_w4a8_moe / _wacc (indexed stacked-expert GEMVs), shared_gate_combine.
 //
@@ -256,6 +273,12 @@ var moePTX []byte
 //
 //go:embed testdata/router_f32.ptx
 var routerF32PTX []byte
+
+// w4permPTX: w4_nibble_permute, which rewrites an int4 expert slot filled from a .giw mapping from the canonical nibble order into the
+// one the int4 GEMVs read. See cuda/w4perm.cu.
+//
+//go:embed testdata/w4perm.ptx
+var w4permPTX []byte
 
 // gemvW4F32PTX: int4-weight GEMVs over f32 activations (gemv_w4f32, gemv_w4f32_moe, gemv_w4f32_moe_wacc) and glu_f32, for
 // a decode that does not round its activations to int8. See cuda/gemv_w4f32.cu.
@@ -426,6 +449,22 @@ var mambaPTX []byte
 //
 //go:embed testdata/nongated_act.ptx
 var nongatedActPTX []byte
+
+// inkling2PTX and inkling2KV16PTX: the Inkling 2 decode visit's steps that are not a GEMV (depth mixes, controllers, clip, short
+// convolutions, the relative-bias attention over the paged cache, the SITU activation), ported from metal/kernels/inkling2_msl.go. The
+// module reads the KV cache, so it has an f16 twin; it has no int8 twin, and an int8 cache fails to load it by name.
+//
+//go:embed testdata/inkling2.ptx
+var inkling2PTX []byte
+
+//go:embed testdata/inkling2_kv16.ptx
+var inkling2KV16PTX []byte
+
+// nativeMoEPTX: the slot-indexed expert GEMVs over GGUF native low-bit blocks (Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS/XS/S), with f32
+// activations and the per-expert output scale; their lookup tables are a blob internal/nativetab builds from aikit (native_experts.go).
+//
+//go:embed testdata/native_moe.ptx
+var nativeMoEPTX []byte
 
 // kvPTX is the module a KV-touching pipeline loads: the f16 twin when the resident's cache is f16, else the f32 module. A module with no
 // int8 twin is nil on an int8 cache, so it fails to load rather than reading int8 bytes as floats: an optional module (the tensor-core

@@ -868,7 +868,7 @@ Since M2 an unpinned load no longer gets a flat 4096: it gets
 
 ## PrefillBlockRows
 
-How Metal bounds a long prompt's prefill memory (`backend/metal/backend.go:metalResident.PrefillBlockRows`,
+How Metal bounds a long prompt's prefill memory (`backend/metal/resident_prefill.go:metalResident.PrefillBlockRows`,
 `backend/metal/prefill.go:resident.prefillScratchBytes`, `decoder/residency.go:Model.prefillBlockRows`). The gates and readings
 are in `docs/completed/task-integration-harness-2026-10.md`, "I8".
 
@@ -909,11 +909,18 @@ The fit-by-default context of an unpinned Metal load (`backend/metal/backend.go:
 - **Chosen once a build (`metalCtxPlan`).** The budget is live, and `resolveMetalCtxCap` is read several times in
   one build (the guard, the slot count, the KV sizing). `residentPreBuild` makes the choice once and returns it in the
   plan, which `BuildResident` hands to `buildResident` and every reader in the build, so they all see one number. A
-  built resident keeps only the plan's ceiling (`resident.ctxPlan`); its need asks the fit choice again at each read.
+  built resident keeps the plan's ceiling and its paging decision (`resident.ctxPlan`); its need asks the fit choice
+  again at each read.
 - **A paged-MoE load keeps 4096** (`metalPagesMoE`), for the reason CUDA's `-moe-cache-experts` does
   (docs/code-notes/cuda.md#resolveCtxCapFit): the expert pager is sized from what is left after everything pinned,
-  so a byte given to KV is a byte its slots never see. `metalPagesMoE` reads the requests, not the resolved slot
-  count: `autoMoESlots` sizes that count from the KV this function decides, and reading it here would recurse.
+  so a byte given to KV is a byte its slots never see. `metalPagesMoE` reads the requests and the plan's own paging
+  decision, not the resolved slot count: `autoMoESlots` sizes that count from the KV this function decides, and
+  reading it here would recurse.
+- **A routed MoE that does not fit pages by default** (`pageMoEByDefault`). When the resident does not fit even after
+  `shrinkCtxToFit`, and `--moe-cache-experts` was left at its default, `residentPreBuild` starts a new plan that pages
+  the experts and runs the guard again on it. A MoE that fits never reaches it, and `--moe-cache-experts=false` keeps
+  the decline. `autoMoESlots` solves the guard's own inequality, so the count it picks is one the guard accepts, and
+  it stops at 64 a layer (`memprice.MetalAutoMoESlotsMax`), the cap `fit`'s planner applies too.
 - **A guard pin is a limit.** `ResidentContextRequest() > 0` without `ResidentContextPinned()` is the load-time
   guard's auto-pin. It goes in as `MetalFitInput.Lower`, which caps the candidate and takes the floor down with it.
 - **What the budget already counts.** By the time `BuildResident` runs, a checkpoint loaded onto the heap has
@@ -1889,7 +1896,7 @@ the f16-MMA batched pass declines and the sequential per-token loop runs instead
 64 (2026-09-20, R3, docs/completed/red-october.md and docs/measurements/metal-prefill-floor-
 2026-09-20.md): the §3.2 pooled gate SHIPS at K=64 alone (critA/B/C all true, S model) and at
 K=64+128 pooled together, and the batched arm beats sequential on served TTFT by 3.83x at
-K=64 and 4.66x at K=128 (bench_peer_prefill.py, three arms interleaved, n=6) — both well past
+K=64 and 4.66x at K=128 (bench_peer_prefill.py, now `repotool bench-peer-prefill`; three arms interleaved, n=6) — both well past
 the >=2x ships band, not just the fidelity precondition. K=64 is the smaller of the two
 registered candidates {64, 128}, so it is the new floor per the brief's own decision rule.
 Previously lowered to 256 (2026-09-12, audit-metal-2026-09-12.md M-02).
@@ -4452,7 +4459,7 @@ full writeup). MEASURED here too, not assumed: with the real fix and with it for
 (qTempScale always 1, i.e. the attn-temp scale silently dropped on every position), the worst
 cosine against the CPU reference over 32 tokens was 0.96446 and 0.96525 respectively — a
 ~0.0008 spread, indistinguishable from noise. testdata/ministral3-tiny is ALSO seeded/synthetic
-(scripts/pin_ministral3_tiny.py), so despite its own test file's comment about deliberately
+(the ministral3_tiny pin script (refforward's docs/anchors.md)), so despite its own test file's comment about deliberately
 exercising AttnTempOrigMaxPos and a real YaRN mscale ratio nontrivially, int8-on-random-weights
 noise still dominates a whole-model resident-vs-CPU comparison at this scale.
 
@@ -5201,8 +5208,9 @@ G-02 changed and the re-bake should be refused pending investigation.
 Regenerate too on a hardware change (different Mac). Runs on every `go test` for the two
 COMMITTED models (mixtral-tiny, llama-attnfa-tiny — no heavy-model dependency, always
 available). gemma4-dense-scaled (449 MB) is NOT committed — over GitHub's practical push
-limit, unlike the tiny ones — so it's a local-only fixture regenerated deterministically via
-`scripts/pin_gemma4_dense_scaled.py`; when it's absent this test skips it and still fully
+limit, unlike the tiny ones — so it's a local-only fixture, built deterministically by
+scripts/pin_gemma4_dense_scaled.py (removed; `git show 036f568c1^:scripts/pin_gemma4_dense_scaled.py`
+recovers it); when it's absent this test skips it and still fully
 checks the other two (keyed comparison, not positional — see below), rather than failing
 opaquely or silently losing coverage for the always-available fixtures too (fixed 2026-09-21;
 every OTHER consumer of that fixture already skipped gracefully, this test was the outlier).
@@ -5235,7 +5243,7 @@ Moved from `backend/metal/snapshot_golden_test.go` (the comment above `TestMetal
 R2: attention_fa, DEFAULT ON past attnFADepthFloor=1024 (backend/metal/model.go; 1536 until B-P03). Every other
 fixture here has head_dim != 128 (mixtral-tiny: 8, gemma4-dense-scaled: 256), so
 canUseAttnFA's hd==128 guard declines on both, regardless of depth — neither can ever
-cover this kernel. llama-attnfa-tiny (scripts/pin_llama_attnfa_tiny.py) is a plain dense
+cover this kernel. llama-attnfa-tiny (committed; its generator was removed) is a plain dense
 GQA Llama shaped to clear every other guard too (no sandwich/postOnly/parallelBlock/
 attnSink/kvI8/lora/MoE/DeltaNet/qGate/window — see canUseAttnFA). Checkpoints straddle
 the floor exactly: curNKeys = pos+1, so pos=1022 (curNKeys=1023) is the last declining
@@ -5253,7 +5261,7 @@ gemma4-dense-scaled (449 MB) is NOT committed — GitHub's practical push limit 
 under that, so it can't be, unlike mixtral-tiny/llama-attnfa-tiny — and every OTHER
 consumer of this fixture (backend/metal/gemma4_dense_scaled_test.go, the cuda/gpu prefill tests,
 decoder/gemma4_moe_forward_test.go) already skips gracefully when it's absent, pointing
-at scripts/pin_gemma4_dense_scaled.py (deterministic, seed 0) to regenerate it. This test
+at scripts/pin_gemma4_dense_scaled.py (deterministic, seed 0; since removed, in git history) to regenerate it. This test
 was the one outlier that didn't, so a fresh machine got an opaque t.Fatalf instead of a
 clean skip. Skipping one model here must not cost the OTHER (committed, always-available)
 fixtures' coverage — see the schema-tolerant comparison below, keyed by (Model,Quant,Depth)
@@ -5415,14 +5423,14 @@ decoder/spec_adaptive.go ships Theta = 0.5, calls it the batched-CPU value, and 
 
 WHAT TO EXPECT HERE, AND WHY IT IS NOT THE CUDA STORY. CUDA's low Theta comes from a verify
 that streams the weights ONCE for the whole block, so the marginal node is far cheaper than a
-step. Metal's ForwardN (backend/metal/backend.go:metalResident.ForwardN) is NOT a batched kernel — it is a plain loop of
+step. Metal's ForwardN (backend/metal/resident_adapter.go:metalResident.ForwardN) is NOT a batched kernel — it is a plain loop of
 single-token Forward calls. If that is the whole story then T(n) = n*T(1) and Theta ~ 1.0,
 which would mean the controller is running Metal on a constant that is too LOW and therefore
 OVER-drafting — the opposite direction from CUDA, where 0.5 is too high and under-drafts.
 That is a prediction from reading the dispatch, and the point of this test is to measure it
 rather than assert it.
 
-TruncateTo is a NO-OP on Metal (backend/metal/backend.go:metalResident.TruncateTo), unlike CUDA where the probe leans on
+TruncateTo is a NO-OP on Metal (backend/metal/resident_adapter.go:metalResident.TruncateTo), unlike CUDA where the probe leans on
 it to hold context depth constant between timed calls. It is safe here for the reason its own
 comment gives — KV positions are overwritten on write and attention reads only keys[0..pos],
 so re-running ForwardN at the same startPos re-attends over the same span. It is called

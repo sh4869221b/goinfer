@@ -19,7 +19,7 @@ demo/chat/dist/
 *.gguf
 *.bin
 # EXCEPTION: mixtral-tiny is a 3.6 MB deterministic random-weight MoE checkpoint
-# (scripts/pin_mixtral_tiny.py). Committed on purpose so the MoE parity gate is a
+# (the mixtral_tiny pin script (refforward's docs/anchors.md)). Committed on purpose so the MoE parity gate is a
 # real T1 — runnable in CI without a per-machine asset — rather than a golden that
 # skips because its checkpoint is gitignored. See docs/parity-coverage-policy.md,
 # "A gate must be able to run, and able to fail".
@@ -32,7 +32,7 @@ demo/chat/dist/
 !decoder/selftestdata/*/
 !decoder/selftestdata/*/model.safetensors
 # EXCEPTION: cohere-tiny + cohere2-tiny are 656 KB deterministic random-weight
-# checkpoints (scripts/pin_cohere_tiny.py, scripts/pin_cohere2_tiny.py). Committed on
+# checkpoints (the cohere_tiny pin script (refforward's docs/anchors.md), the cohere2_tiny pin script (refforward's docs/anchors.md)). Committed on
 # purpose so the Cohere / Command-R (v1 + v2) forward-parity gates are real T1s —
 # runnable in CI without a per-machine asset — rather than goldens that skip because
 # their checkpoint is gitignored. Same rationale as mixtral-tiny above; see
@@ -41,11 +41,11 @@ demo/chat/dist/
 !testdata/cohere-tiny/model.safetensors
 !testdata/cohere2-tiny/
 !testdata/cohere2-tiny/model.safetensors
-# EXCEPTION: qwen3asr-tiny is a 178 KB random-weight Qwen3-ASR (audio encoder, projector and a tiny Qwen3 decoder) in the REAL checkpoint's layout (scripts/pin_qwen3asr_tiny.py), committed so
+# EXCEPTION: qwen3asr-tiny is a 178 KB random-weight Qwen3-ASR (audio encoder, projector and a tiny Qwen3 decoder) in the REAL checkpoint's layout (the qwen3asr_tiny pin script in refforward's docs/anchors.md), committed so
 # the encoder gate (G-S14b2) is a real T1 that runs in CI instead of a golden that skips because its checkpoint is gitignored.
 !testdata/qwen3asr-tiny/
 !testdata/qwen3asr-tiny/model.safetensors
-# EXCEPTION: whisper-tiny-rand is a 444 KB random-weight Whisper (encoder and decoder; scripts/pin_whisper_tiny.py) that transformers reloads, committed so the Whisper encoder gate (G-S14d1) runs in CI.
+# EXCEPTION: whisper-tiny-rand is a 444 KB random-weight Whisper (encoder and decoder; the whisper_tiny pin script in refforward's docs/anchors.md) that transformers reloads, committed so the Whisper encoder gate (G-S14d1) runs in CI.
 !testdata/whisper-tiny-rand/
 !testdata/whisper-tiny-rand/model.safetensors
 !testdata/whisper-tiny-ts/model.safetensors
@@ -56,6 +56,10 @@ demo/chat/dist/
 # transformers 4.57 layout; scripts/pin_qwen3vlmoe_tiny.py), committed so G-S10q-a runs in CI.
 !testdata/qwen3vlmoe-tiny/
 !testdata/qwen3vlmoe-tiny/model.safetensors
+# EXCEPTION: qwen4-moe-tiny is a deterministic random-weight Qwen4-MoE checkpoint (4-stream gated residual,
+# GDN + QSA block-sparse attention, PLE n-gram embedding, MoE) committed so TestQwen4MoeTiny_textParity runs in CI.
+!decoder/testdata/qwen4-moe-tiny/
+!decoder/testdata/qwen4-moe-tiny/model.safetensors
 # EXCEPTION: glm-ocr-tiny is a 760 KB deterministic random-weight GLM-OCR text decoder
 # (scripts/pin_glm_ocr_tiny.py), real tensor layout (model.language_model.*, lm_head.weight) plus a
 # fake multi-token-prediction layer at layers.<NumLayers> that the loader must skip. Committed on
@@ -70,7 +74,7 @@ demo/chat/dist/
 !testdata/glm-ocr-vision-tiny/
 !testdata/glm-ocr-vision-tiny/model.safetensors
 # EXCEPTION: qwen3vl-vision-tiny is aikit's tiny Qwen3-VL tower with DeepStack (about 1 MB, a copy of aikit's fixture,
-# pinned by scripts/pin_qwen3vl_vision_tiny.py), committed so G-S10e's Metal check runs without an aikit checkout.
+# the qwen3vl_vision_tiny pin script in refforward's docs/anchors.md), committed so G-S10e's Metal check runs without an aikit checkout.
 !testdata/qwen3vl-vision-tiny/
 !testdata/qwen3vl-vision-tiny/model.safetensors
 # EXCEPTION: internal/vision/testdata holds the tiny tower checkpoints the vision package's tests read (copied from
@@ -78,7 +82,7 @@ demo/chat/dist/
 # from it (siglip-tiny), which is why they sit beside the package rather than in testdata/.
 !internal/vision/testdata/*/model.safetensors
 # EXCEPTION: lfm2-tiny is a 708 KB deterministic random-weight conv/attention hybrid
-# (scripts/pin_lfm2_tiny.py). Committed on purpose so the LFM2/LFM2.5 forward-parity gate
+# (the lfm2_tiny pin script (refforward's docs/anchors.md)). Committed on purpose so the LFM2/LFM2.5 forward-parity gate
 # is a real T1 — runnable in CI without a per-machine asset — rather than a golden that
 # skips because its checkpoint is gitignored. Same rationale and size class as cohere-tiny
 # above; see docs/parity-coverage-policy.md, "A gate must be able to run, and able to fail".
@@ -87,8 +91,8 @@ demo/chat/dist/
 # assertion in TestLFM2_textParity is the only thing that would catch either coming back.
 !testdata/lfm2-tiny/
 !testdata/lfm2-tiny/model.safetensors
-# EXCEPTION: decoder/testdata/qwen3_5-tiny-normw is the dense Qwen3.5 tiny checkpoint with a seeded random final-norm weight (873 KB, deterministic:
-# scripts/pin_prompt_hidden.py, scripts/pin_prompt_hidden_all.py). It is the only fixture that can see a missing or doubled final norm (the others' final-norm
+# EXCEPTION: decoder/testdata/qwen3_5-tiny-normw is the dense Qwen3.5 tiny checkpoint with a seeded random final-norm weight (873 KB, a frozen fixture,
+# qwen3_5-tiny with only the final norm redrawn). It is the only fixture that can see a missing or doubled final norm (the others' final-norm
 # weights are all 0, a scale of exactly 1), and D2 left its model.safetensors out of the commit because of the rule above, so the gate skipped it on every fresh checkout.
 !decoder/testdata/qwen3_5-tiny-normw/
 !decoder/testdata/qwen3_5-tiny-normw/model.safetensors
@@ -97,7 +101,7 @@ demo/chat/dist/
 !decoder/testdata/qwen3_5_moe-tiny/
 !decoder/testdata/qwen3_5_moe-tiny/model.safetensors
 # EXCEPTION: llama-tiny is a 710 KB deterministic random-weight PLAIN llama checkpoint
-# (scripts/pin_llama_tiny.py). Committed for the same reason as the four above, plus one of
+# (the llama_tiny pin script (refforward's docs/anchors.md)). Committed for the same reason as the four above, plus one of
 # its own: `llama` is a REQUIRED parity gate and the most common architecture in the
 # ecosystem, and it had NO tiny fixture anywhere in this tree — only goldens. The only llama
 # checkpoints on any machine here are the Linux box's gitignored llama3.2-1b (2.4 GB),
@@ -180,7 +184,7 @@ demo/chat/dist/
 # T3-in-practice — labelled as such per docs/parity-coverage-policy.md.
 !testdata/dflash_qwen3_4b_ref.safetensors
 !testdata/dspark_qwen3_4b_ref.safetensors
-# EXCEPTION: glm-tiny.gguf is an 812 KB SYNTHETIC GGUF — scripts/pin_glm_tiny.py builds a
+# EXCEPTION: glm-tiny.gguf is an 812 KB SYNTHETIC GGUF — the glm_tiny pin script (refforward's docs/anchors.md) builds a
 # randomly-initialized Glm4MoeForCausalLM from a config (vocab 256, hidden 64, 3 layers; no real
 # GLM weights are copied, so no licensing question), and scripts/pin_glm_tiny_gguf.py converts it.
 # Committed on purpose: while it was gitignored, TestStreamTranscodeMatchesResident and the .giw
@@ -213,7 +217,6 @@ testdata/*-sharded
 # downloaded quantized HF checkpoints for the GPTQ/AWQ parity gates (~0.8 GB each)
 testdata/*-gptq
 testdata/*-awq
-# generated tiny qwen3_5_moe parity checkpoint (scripts/pin_qwen35_forward.py)
 # generated tiny/scaled parity checkpoints — weights are *.safetensors (ignored above), but the
 # tokenizer/config JSONs are not, so ignore the whole dirs; the *_golden.json in testdata/ stay tracked.
 testdata/tiny-qwen2-moe/
@@ -239,8 +242,7 @@ testdata/gpt2
 testdata/llama3-tokenizer
 testdata/mellum2-tokenizer
 testdata/gemma4-dense-scaled-*/
-# generated tiny vision-language parity checkpoints (scripts/pin_siglip_vision.py,
-# scripts/pin_gemma3_vl_tiny.py) — regenerated locally; the *_golden.json stay tracked.
+# generated tiny vision-language parity checkpoints (fixture builders named in refforward's docs/anchors.md) — regenerated locally where not excepted above; the *_golden.json stay tracked.
 testdata/qwen3vl-tiny/
 testdata/gemma4-vl-tiny/
 testdata/gemma4-vl-bidir-tiny/
@@ -321,7 +323,7 @@ testdata/gemma4-moe-scaled/
 # ~1.3MB each and goinfer's loader reads only those, so the T1 gate runs in CI
 # like mixtral-tiny's does). poolside's vendored modeling_laguna.py /
 # configuration_laguna.py are NOT redistributed — they are fetched on demand by
-# scripts/pin_laguna_tiny.py, which is the only thing that needs them.
+# the laguna_tiny pin script (refforward's docs/anchors.md), which is the only thing that needs them.
 decoder/testdata/.laguna-code-*/
 decoder/testdata/laguna-*-tiny/*.py
 !decoder/testdata/laguna-xs21-tiny/model.safetensors
@@ -330,10 +332,21 @@ decoder/testdata/laguna-*-tiny/*.py
 
 # Spark-X2.5 (spark2_5) tiny fixture — same discipline as Laguna above: the WEIGHTS and
 # config.json are tracked (~10 MB), XHToken's vendored modeling_spark.py / configuration_spark.py
-# are NOT redistributed — fetched on demand by scripts/pin_spark2_5_tiny.py / pin_spark2_5_real.py.
+# are NOT redistributed — fetched on demand by the spark2_5_tiny pin script (refforward's docs/anchors.md).
 decoder/testdata/.spark2-5-code/
 decoder/testdata/spark2-5-tiny/*.py
 !decoder/testdata/spark2-5-tiny/model.safetensors
+!decoder/testdata/olmicro-tiny/model.safetensors
+
+# LFM3 (lfm3) tiny fixture: weights and config.json tracked for CI T1 parity.
+!decoder/testdata/lfm3-tiny/model.safetensors
+
+# llama-nsa: scratch checkpoint directory that the llama-nsa //go:generate line in decoder/refforward_goldens_test.go
+# unpacks from llama_nsa_tiny.safetensors.gz and llama_nsa_tiny_config.json, and removes when refforward succeeds.
+decoder/testdata/.llama-nsa-tiny/
+
+# Aion 1.0 Instruct (aion_instruct) tiny fixture: weights and config.json tracked for CI T1 parity.
+!decoder/testdata/aion-instruct-tiny/model.safetensors
 
 # Flint (flint) tiny fixture (~1.5 MB, scripts/pin_flint_tiny.py): weights and config.json are
 # tracked so the T1 forward and window-boundary gates run in CI; the fetched upstream
@@ -353,14 +366,14 @@ decoder/testdata/mellum-*-slice/
 
 # InternLM3 tiny fixture: 576KB, so the WEIGHTS are tracked and the gate runs in CI (same
 # call as mixtral-tiny and the laguna tinies). Nothing vendored here -- it is a plain
-# LlamaForCausalLM generated by scripts/pin_internlm3_tiny.py.
+# LlamaForCausalLM generated by the internlm3_tiny pin script (refforward's docs/anchors.md).
 !decoder/testdata/internlm3-tiny/model.safetensors
 !decoder/testdata/internlm2-tiny/model.safetensors
 
 # Qwen3.8 (qwen3_5) tiny fixture: 853KB, so the WEIGHTS are tracked and the parity gate runs
-# in CI. A plain tiny-random Qwen3_5ForCausalLM from scripts/pin_qwen3_5_forward.py -- the
-# only reason to track it is that this family's gate must exercise BOTH mixers (3 DeltaNet
-# layers + 1 softmax), which a config-only fixture cannot do.
+# in CI. A plain tiny-random Qwen3_5ForCausalLM (built by the qwen3_5_forward pin script,
+# refforward's docs/anchors.md) -- the only reason to track it is that this family's gate must
+# exercise BOTH mixers (3 DeltaNet layers + 1 softmax), which a config-only fixture cannot do.
 !decoder/testdata/qwen3_5-tiny/model.safetensors
 
 # repowise index — generated codebase-intelligence artifacts, never committed
@@ -375,12 +388,12 @@ decoder/testdata/mellum-*-slice/
 apps/site/_site/
 
 apps/site/data/release.json
-# EXCEPTION: testdata/mistral-tiny-window (1.9 MB, deterministic: scripts/pin_mistral_tiny_window.py) is the sliding-window fixture (window 16, 48-token golden). Its config
+# EXCEPTION: testdata/mistral-tiny-window (1.9 MB, deterministic: the mistral_tiny_window pin script (refforward's docs/anchors.md)) is the sliding-window fixture (window 16, 48-token golden). Its config
 # files were tracked and its model.safetensors was not, so on a fresh checkout the CUDA and WebGPU window tests, `gate identity`'s mistral asset and
 # decoder.TestMistralTinyWindow_matchesHF had nothing to load.
 !testdata/mistral-tiny-window/
 !testdata/mistral-tiny-window/model.safetensors
-# EXCEPTION: internal/clef/testdata/tiny (247 KB, deterministic: scripts/pin_clef_e2e_tiny.py) is the tiny Clef head for the end-to-end pipeline gate
+# EXCEPTION: internal/clef/testdata/tiny (247 KB, deterministic: the clef_e2e_tiny pin script in refforward's docs/anchors.md) is the tiny Clef head for the end-to-end pipeline gate
 # (internal/clef/pipeline_test.go). Without the exception the weights would be silently dropped by the rule above and the gate would fail on a fresh checkout.
 !internal/clef/testdata/tiny/
 !internal/clef/testdata/tiny/joint_head.safetensors

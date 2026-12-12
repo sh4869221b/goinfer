@@ -1,0 +1,24 @@
+{
+  "uses": [
+    "core",
+    "loaders",
+    "quant"
+  ],
+  "own": [
+    "decoder/ollama_text_sweep_test.go",
+    "internal/runtime/families/arch_ollama_text_sweep.go",
+    "internal/runtime/wbuild/weights_ollama_sweep.go"
+  ],
+  "deps_hash": "sha256:cbf0868288658c55f1e3b9187e61a47ac03214b60459c3b09ae9a314a28b3ed5",
+  "status": "validated",
+  "validated_at": "24f3f7604",
+  "date": "2026-12-08",
+  "reference": "transformers 5.15.0 float32 (bigcode/starcoder2-3b); tiny golden: refforward v0.22.0 f64, anchored to the transformers 5.15.0 float64 golden, re-derived under 5.16.1 (Starcoder2ForCausalLM, tiny random)",
+  "machine": "linux-amd64",
+  "method": "full-forward-oracle",
+  "metrics": {
+    "argmax_pct": 100.0,
+    "cosine_min": 1.0,
+    "cosine_mean": 1.0
+  }
+}

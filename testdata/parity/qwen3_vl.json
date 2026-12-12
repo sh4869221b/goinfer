@@ -5,14 +5,15 @@
     "quant"
   ],
   "own": [
-    "decoder/arch_qwen3_vl.go",
-    "decoder/arch_qwen3.go"
+    "internal/runtime/families/arch_qwen3_vl.go",
+    "internal/runtime/families/arch_qwen3.go",
+    "decoder/config/config_qwen3.go"
   ],
-  "deps_hash": "sha256:0e0ce31069fc1511d51358f8cf37a7140831317e79c6300aca728df24bacc79a",
+  "deps_hash": "sha256:73f72b23e41b64ee275076086bf1f65e09c6394b35d34967145b292dab1ce29c",
   "status": "validated",
   "validated_at": "7ee05f0a",
   "date": "2026-10-08",
-  "reference": "HF f32 (Qwen/Qwen3-VL-2B-Instruct): the text forward (TestQwen3VLReal_gate: logit cosine 1.000000, argmax and a 6-token continuation equal) and a real image prompt through the tower with DeepStack (TestQwen3VLImageReal, table.png: last-position cosine 1.000000, argmax equal, 15/15 text positions after the image; three planted defects red)",
+  "reference": "Qwen/Qwen3-VL-2B-Instruct: the text forward, against refforward float64 (TestQwen3VLReal_gate: logit cosine 1.000000, argmax and a 6-token continuation equal) and, against HF f32, a real image prompt through the tower with DeepStack (TestQwen3VLImageReal, table.png: last-position cosine 1.000000, argmax equal, 15/15 text positions after the image; three planted defects red)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

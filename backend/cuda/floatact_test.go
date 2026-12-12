@@ -18,7 +18,7 @@ import (
 func TestGemma4MoE_floatParity(t *testing.T) {
 	const dir = "../../testdata/gemma4-moe-tiny"
 	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no fixture (%s): run scripts/pin_gemma4_moe_forward.py", dir)
+		t.Skipf("no fixture (%s): its generator was removed and is in git history", dir)
 	}
 	mc, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4"})
 	if err != nil {
@@ -34,8 +34,8 @@ func TestGemma4MoE_floatParity(t *testing.T) {
 		t.Fatalf("load (cpu int4): %v", err)
 	}
 	defer m4.Close()
-	decoder.SetInt4FloatActForTest(true)
-	defer decoder.SetInt4FloatActForTest(false)
+	decoder.SetInt4FloatActForTest(m4, true)
+	defer decoder.SetInt4FloatActForTest(m4, false)
 	prompt := []int{1, 7, 42, 100, 5, 200, 13, 88, 3, 71, 128, 9, 250, 17, 60, 200}
 	c := m4.NewCache(len(prompt))
 	for i, tok := range prompt {

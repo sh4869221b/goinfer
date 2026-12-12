@@ -73,7 +73,7 @@ func TestKSD7_prefillIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a = append([]float32(nil), a...)
+	a = slices.Clone(a)
 	b, err := pfn.PrefillLast(context.Background(), ksd7Prompt(mn, 100), 0)
 	if err != nil {
 		t.Fatal(err)
@@ -89,12 +89,12 @@ func TestKSD7_prefillIdentity(t *testing.T) {
 // resident's PrefillLast wall time with the per-weight dequant (A) and the half2 one (B), two residents in one process, A B B A
 // over 10 pairs after 2 warm runs each; the first runs' logits must be byte-equal. A timed run: hold the timing lock.
 //
-//	GOINFER_KSD7_TIMING=1 python3 scripts/timing_lock.py run --label ksd7-g2 -- go test -tags goinfer_testhooks -count=1 -run '^TestKSD7_prefillSpeed$' -v ./metal/
+//	GOINFER_KSD7_TIMING=1 go run ./cmd/repotool timing-lock run --label ksd7-g2 -- go test -tags goinfer_testhooks -count=1 -run '^TestKSD7_prefillSpeed$' -v ./metal/
 func TestKSD7_prefillSpeed(t *testing.T) {
 	if os.Getenv("GOINFER_KSD7_TIMING") == "" {
 		t.Skip("set GOINFER_KSD7_TIMING=1 (a timed run under the timing lock)")
 	}
-	path := os.ExpandEnv("$HOME/models/qwen2.5-coder-1.5b-instruct-q4_k_m.int4.metal.v17.giw")
+	path := os.ExpandEnv("$HOME/models/qwen2.5-coder-1.5b-instruct-q4_k_m.int4.metal.v19.giw")
 	opts := decoder.Options{Backend: "metal", ResidentContext: 4096}
 	mo, rfo, pfo := ksd7Load(t, path, opts, true)
 	_, rfn, pfn := ksd7Load(t, path, opts, false)
@@ -106,7 +106,7 @@ func TestKSD7_prefillSpeed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return time.Since(t0).Seconds(), append([]float32(nil), lg...)
+		return time.Since(t0).Seconds(), slices.Clone(lg)
 	}
 	_, la := run(rfo, pfo)
 	_, lb := run(rfn, pfn)
@@ -145,7 +145,7 @@ func TestKSD7_prefillSpeed(t *testing.T) {
 // the logits byte-equal. Not timed; a real checkpoint (GOINFER_HEAVY_TESTS=1).
 func TestKSD7_memoryUnchanged(t *testing.T) {
 	testgate.RequireHeavy(t)
-	path := os.ExpandEnv("$HOME/models/qwen2.5-coder-1.5b-instruct-q4_k_m.int4.metal.v17.giw")
+	path := os.ExpandEnv("$HOME/models/qwen2.5-coder-1.5b-instruct-q4_k_m.int4.metal.v19.giw")
 	if _, err := os.Stat(path); err != nil {
 		t.Skipf("no checkpoint at %s", path)
 	}
@@ -163,7 +163,7 @@ func TestKSD7_memoryUnchanged(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return prefillScratchSeen.Load() - before, int64(probe.CurrentAllocatedSize()) - base, append([]float32(nil), lg...)
+		return prefillScratchSeen.Load() - before, int64(probe.CurrentAllocatedSize()) - base, slices.Clone(lg)
 	}
 	os1, oa, ol := arm(true)
 	ns, na, nl := arm(false)

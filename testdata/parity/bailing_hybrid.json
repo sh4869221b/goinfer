@@ -6,25 +6,27 @@
     "moe"
   ],
   "own": [
-    "decoder/arch_bailing_hybrid.go",
-    "decoder/kda.go",
-    "decoder/kda_rehearsal.go",
-    "decoder/forward_deepseek.go",
-    "decoder/mla_int8.go"
+    "internal/runtime/families/arch_bailing_hybrid.go",
+    "internal/runtime/cpuengine/kda.go",
+    "internal/runtime/cpuengine/kda_rehearsal.go",
+    "internal/runtime/cpuengine/forward_deepseek.go",
+    "decoder/mla_int8.go",
+    "internal/runtime/cpuengine/mla_int8.go",
+    "decoder/config/config_bailing.go"
   ],
   "programs": [
     "testdata/bailing_hybrid-tiny"
   ],
-  "deps_hash": "sha256:d649c827dbfdb2124fed98b65fa4789d6d89f0bedbda3a44891d1b7ad3192e39",
-  "status": "experimental",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "hand-assembled f32 reference (bailing_hybrid-tiny fixture, MLA+KDA composition, KDA's per-channel-decay recurrence via fla-org's own naive reference)",
+  "deps_hash": "sha256:77dc5409c63e39c5a7ee62afc383bd1de7ee41b7e7e8f34d4f7e2c2c41446096",
+  "status": "validated",
+  "validated_at": "909f42803",
+  "date": "2026-12-05",
+  "reference": "refforward float64 (Ling-3.0-tiny; int8 resident)",
   "machine": "linux-amd64",
-  "method": "tiny-golden",
+  "method": "real-model-oracle",
   "metrics": {
     "argmax_pct": 100.0,
-    "cosine_min": 1.00000,
-    "cosine_mean": 1.00000
+    "cosine_min": 0.99295,
+    "cosine_mean": 0.99295
   }
 }

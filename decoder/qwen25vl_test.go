@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"math"
 	"os"
 	"testing"
 
+	"github.com/townsendmerino/goinfer/internal/runtime/rope"
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
 	"github.com/townsendmerino/goinfer/internal/vision"
 )
@@ -23,13 +23,13 @@ func TestQwen25VL_e2eChain(t *testing.T) {
 	const ckpt = "../testdata/qwen25vl-tiny"
 	raw, err := os.ReadFile(golden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no golden — run scripts/pin_qwen25vl_image.py")
+		t.Skipf("no golden — run go generate -run refforward ./decoder/")
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
 	}
 	if _, err := os.Stat(ckpt); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no checkpoint — run scripts/pin_qwen25vl_tiny.py")
+		t.Skipf("no checkpoint — restore the committed fixture (built by its pin script; refforward's docs/anchors.md names it)")
 	}
 	var g struct {
 		InputIDs     []int     `json:"input_ids"`
@@ -60,7 +60,7 @@ func TestQwen25VL_e2eChain(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	defer m.Close()
-	mropePos, err := mropePositions(g.InputIDs, g.ImageToken, g.GridTHW, merge)
+	mropePos, err := rope.MRoPEPositions(g.InputIDs, g.ImageToken, g.GridTHW, merge)
 	if err != nil {
 		t.Fatalf("mropePositions: %v", err)
 	}
@@ -75,96 +75,15 @@ func TestQwen25VL_e2eChain(t *testing.T) {
 	if gotArg != g.Argmax {
 		t.Errorf("e2e argmax = %d, want %d", gotArg, g.Argmax)
 	}
-	if cos < 0.99 {
-		t.Errorf("e2e last-logit cosine %.6f < 0.99", cos)
+	// Relative L2, not cosine: a wrong position layout moves these logits well under 1% and still reads a cosine near 1.
+	rel := relL2(logits, g.LastLogits)
+	t.Logf("e2e relative L2 %.3g", rel)
+	if rel > 1e-5 {
+		t.Errorf("e2e last-logit relative L2 %.3g > 1e-5", rel)
 	}
 	// tiny-golden: goinfer's full vision-encoder→text-decoder pass vs the HF forward of the seeded
-	// qwen2.5-VL-tiny fixture. Floor 0.99 (the vision encoder path is looser than a text-only diff).
+	// qwen2.5-VL-tiny fixture.
 	emitParityRow(t, "qwen2_5_vl", "tiny-golden", "HF (qwen2.5-VL-tiny seeded fixture, e2e encoder→decoder)", 100.0, float64(cos), float64(cos))
-}
-
-// TestMRoPEPositions gates the get_rope_index port against the pinned HF golden
-// (scripts/pin_qwen25vl_image.py): the 3D (t,h,w) positions for a text+image
-// sequence must match HF token-for-token — text scalar, image block on the merged
-// grid, scalar resuming from the block max + 1.
-func TestMRoPEPositions(t *testing.T) {
-	const golden = "../testdata/qwen25vl_tiny_image_golden.json"
-	raw, err := os.ReadFile(golden)
-	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no golden — run scripts/pin_qwen25vl_image.py")
-	}
-	if err != nil {
-		t.Fatalf("read golden: %v", err)
-	}
-	var g struct {
-		InputIDs    []int    `json:"input_ids"`
-		ImageToken  int      `json:"image_token_id"`
-		GridTHW     [][3]int `json:"grid_thw"`
-		PositionIDs [][]int  `json:"position_ids"` // [3][seq] = t,h,w rows
-	}
-	if err := json.Unmarshal(raw, &g); err != nil {
-		t.Fatalf("parse golden: %v", err)
-	}
-	const merge = 2 // testdata/qwen25vl-tiny spatial_merge_size
-
-	got, err := mropePositions(g.InputIDs, g.ImageToken, g.GridTHW, merge)
-	if err != nil {
-		t.Fatalf("mropePositions: %v", err)
-	}
-	if len(got) != len(g.InputIDs) {
-		t.Fatalf("got %d positions, want %d", len(got), len(g.InputIDs))
-	}
-	for i := range got {
-		for c := range 3 {
-			if got[i][c] != g.PositionIDs[c][i] {
-				t.Errorf("pos[%d][%d] = %d, want %d (got row-major %v)", i, c, got[i][c], g.PositionIDs[c][i], got[i])
-			}
-		}
-	}
-}
-
-// TestApplyMRoPE_scalarEquivalence is the text-path-stays-inert gate at the kernel
-// level: for a TEXT token (all three position components equal), applyMRoPE must
-// produce EXACTLY what applyRoPE does for that scalar position — so text decode is
-// bit-identical whether or not the m-RoPE path is taken.
-func TestApplyMRoPE_scalarEquivalence(t *testing.T) {
-	const heads, headDim = 2, 16
-	half := headDim / 2
-	section := []int{4, 2, 2} // sums to half=8
-	invFreq := make([]float64, half)
-	for d := range invFreq {
-		invFreq[d] = math.Pow(10000, -2*float64(d)/float64(headDim))
-	}
-	base := make([]float32, heads*headDim)
-	for i := range base {
-		base[i] = float32((i*7)%13)*0.1 - 0.6
-	}
-	for _, pos := range []int{0, 1, 5, 42, 1000} {
-		a := append([]float32(nil), base...)
-		b := append([]float32(nil), base...)
-		applyRoPE(a, heads, headDim, pos, invFreq, 1.0)
-		applyMRoPE(b, heads, headDim, [3]int{pos, pos, pos}, section, invFreq, 1.0, false)
-		for i := range a {
-			if a[i] != b[i] {
-				t.Fatalf("pos %d: applyMRoPE[%d]=%v != applyRoPE %v", pos, i, b[i], a[i])
-			}
-		}
-	}
-	// A divergent (image) position must NOT equal the scalar result (non-vacuous).
-	a := append([]float32(nil), base...)
-	b := append([]float32(nil), base...)
-	applyRoPE(a, heads, headDim, 4, invFreq, 1.0)
-	applyMRoPE(b, heads, headDim, [3]int{4, 5, 6}, section, invFreq, 1.0, false)
-	same := true
-	for i := range a {
-		if a[i] != b[i] {
-			same = false
-			break
-		}
-	}
-	if same {
-		t.Error("divergent t/h/w positions produced the scalar result — m-RoPE has no effect")
-	}
 }
 
 // TestQwen25VL_imageParity is the P5 end-to-end decoder gate: inject the (HF
@@ -178,13 +97,13 @@ func TestQwen25VL_imageParity(t *testing.T) {
 	const ckpt = "../testdata/qwen25vl-tiny"
 	raw, err := os.ReadFile(golden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no golden — run scripts/pin_qwen25vl_image.py")
+		t.Skipf("no golden — run go generate -run refforward ./decoder/")
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
 	}
 	if _, err := os.Stat(ckpt); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no checkpoint — run scripts/pin_qwen25vl_tiny.py")
+		t.Skipf("no checkpoint — restore the committed fixture (built by its pin script; refforward's docs/anchors.md names it)")
 	}
 	var g struct {
 		InputIDs      []int     `json:"input_ids"`
@@ -208,7 +127,7 @@ func TestQwen25VL_imageParity(t *testing.T) {
 	}
 	defer m.Close()
 
-	mropePos, err := mropePositions(g.InputIDs, g.ImageToken, g.GridTHW, merge)
+	mropePos, err := rope.MRoPEPositions(g.InputIDs, g.ImageToken, g.GridTHW, merge)
 	if err != nil {
 		t.Fatalf("mropePositions: %v", err)
 	}
@@ -223,12 +142,14 @@ func TestQwen25VL_imageParity(t *testing.T) {
 	if gotArg != g.Argmax {
 		t.Errorf("image-path argmax = %d, want %d", gotArg, g.Argmax)
 	}
-	if cos < 0.99 {
-		t.Errorf("image-path last-logit cosine %.6f < 0.99", cos)
+	rel := relL2(logits, g.LastLogits)
+	t.Logf("image-path relative L2 %.3g", rel)
+	if rel > 1e-5 {
+		t.Errorf("image-path last-logit relative L2 %.3g > 1e-5", rel)
 	}
 
 	// Decode past the image prompt — gates decode-time m-RoPE (positions resume at
-	// seqPos+mropeDelta). The cache carries mropePos+mropeDelta from the prefill.
+	// seqPos+rope.MRoPEDelta). The cache carries mropePos+rope.MRoPEDelta from the prefill.
 	got := make([]int, 0, len(g.Continuation))
 	for range g.Continuation {
 		id := sampling.Argmax(logits)
@@ -255,7 +176,7 @@ func TestQwen25VL_generate(t *testing.T) {
 	const ckpt = "../testdata/qwen25vl-tiny"
 	raw, err := os.ReadFile(golden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no golden — run scripts/pin_qwen25vl_image.py")
+		t.Skipf("no golden — run go generate -run refforward ./decoder/")
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -304,7 +225,7 @@ func TestQwen25VL_generate(t *testing.T) {
 }
 
 // TestQwen25VL_textParity loads the tiny Qwen2.5-VL checkpoint (scripts/
-// pin_qwen25vl_tiny.py) through goinfer's loader + forward and asserts the
+// the qwen25vl_tiny pin script (refforward's docs/anchors.md)) through goinfer's loader + forward and asserts the
 // TEXT-ONLY path matches the HF golden — the P5 invariant: a Qwen2.5-VL
 // checkpoint's text decoder (vision tower / merger ignored) loads and runs exactly
 // like a Qwen2, since m-RoPE degenerates to scalar RoPE when the 3 position
@@ -312,7 +233,7 @@ func TestQwen25VL_generate(t *testing.T) {
 // image seam (m-RoPE 3D positions + the ViT) in later increments.
 func TestQwen25VL_textParity(t *testing.T) {
 	textParity{
-		golden: "../testdata/qwen25vl_tiny_text_golden.json", ckpt: "../testdata/qwen25vl-tiny", pin: "scripts/pin_qwen25vl_tiny.py",
+		golden: "../testdata/qwen25vl_tiny_text_golden.json", ckpt: "../testdata/qwen25vl-tiny", pin: "the qwen25vl_tiny pin script (refforward's docs/anchors.md)",
 		label: "qwen2.5-VL text parity",
 	}.run(t)
 }

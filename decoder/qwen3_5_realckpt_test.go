@@ -52,9 +52,9 @@ func TestQwen38Real_gate(t *testing.T) {
 	}
 	defer m.Close()
 
-	a := m.w.arch
-	if a.Name != "qwen3_5" || a.qwen35 == nil {
-		t.Fatalf("arch = %q (qwen35=%v), want qwen3_5", a.Name, a.qwen35 != nil)
+	a := m.w.Arch
+	if a.Name != "qwen3_5" || a.Qwen35 == nil {
+		t.Fatalf("arch = %q (qwen35=%v), want qwen3_5", a.Name, a.Qwen35 != nil)
 	}
 	if a.MoE != nil {
 		t.Fatal("arch.MoE != nil — Qwen3.8 is the DENSE member of this family")
@@ -81,7 +81,7 @@ func TestQwen38Real_gate(t *testing.T) {
 	// 3:1 interleave: 48 DeltaNet + 16 softmax, softmax on every 4th layer.
 	lin, full := 0, 0
 	for i := range a.NumLayers {
-		if a.isLinearLayer(i) {
+		if a.IsLinearLayer(i) {
 			lin++
 			continue
 		}
@@ -95,7 +95,7 @@ func TestQwen38Real_gate(t *testing.T) {
 	}
 
 	// DeltaNet geometry, on real weights. GVA: 48 value heads over 16 key heads (rep 3).
-	g := a.qwen35
+	g := a.Qwen35
 	if g.NumKeyHeads != 16 || g.NumValueHeads != 48 || g.KeyHeadDim != 128 || g.ValueHeadDim != 128 {
 		t.Errorf("DeltaNet = %dk×%d / %dv×%d, want 16×128 / 48×128",
 			g.NumKeyHeads, g.KeyHeadDim, g.NumValueHeads, g.ValueHeadDim)
@@ -117,26 +117,26 @@ func TestQwen38Real_gate(t *testing.T) {
 	// shape assertion: st.TensorF32 is given the expected dims and errors on a mismatch.
 	// Restating the lengths keeps that implicit contract visible at the gate.
 	l3 := m.w.Layers[3] // first full_attention layer
-	if l3.qattn == nil || l3.delta != nil {
-		t.Fatalf("layer 3 mixer = (qattn=%v, delta=%v), want the softmax set", l3.qattn != nil, l3.delta != nil)
+	if l3.QAttn == nil || l3.Delta != nil {
+		t.Fatalf("layer 3 mixer = (qattn=%v, delta=%v), want the softmax set", l3.QAttn != nil, l3.Delta != nil)
 	}
-	if got, want := l3.qattn.qProj.Rows(), 2*a.NumHeads*a.HeadDim; got != want {
+	if got, want := l3.QAttn.QProj.Rows(), 2*a.NumHeads*a.HeadDim; got != want {
 		t.Errorf("layer 3 q_proj = %d rows, want %d (query ‖ gate: 2·24·256)", got, want)
 	}
-	if got, want := l3.qattn.kProj.Rows(), a.NumKVHeads*a.HeadDim; got != want {
+	if got, want := l3.QAttn.KProj.Rows(), a.NumKVHeads*a.HeadDim; got != want {
 		t.Errorf("layer 3 k_proj = %d rows, want %d", got, want)
 	}
 	// Layer 0 is the other mixer, and its projections carry the DeltaNet's own geometry:
 	// in_proj_qkv is [2·keyDim + valueDim, hidden] — one FUSED tensor, unlike in_proj_z.
 	l0 := m.w.Layers[0]
-	if l0.delta == nil || l0.qattn != nil {
-		t.Fatalf("layer 0 mixer = (qattn=%v, delta=%v), want the DeltaNet set", l0.qattn != nil, l0.delta != nil)
+	if l0.Delta == nil || l0.QAttn != nil {
+		t.Fatalf("layer 0 mixer = (qattn=%v, delta=%v), want the DeltaNet set", l0.QAttn != nil, l0.Delta != nil)
 	}
 	keyDim, valueDim := g.KeyHeadDim*g.NumKeyHeads, g.ValueHeadDim*g.NumValueHeads
-	if got, want := l0.delta.inProjQKV.Rows(), 2*keyDim+valueDim; got != want {
+	if got, want := l0.Delta.InProjQKV.Rows(), 2*keyDim+valueDim; got != want {
 		t.Errorf("layer 0 in_proj_qkv = %d rows, want %d (q‖k‖v fused)", got, want)
 	}
-	if got, want := l0.delta.inProjZ.Rows(), valueDim; got != want {
+	if got, want := l0.Delta.InProjZ.Rows(), valueDim; got != want {
 		t.Errorf("layer 0 in_proj_z = %d rows, want %d (SEPARATE from qkv on this family)", got, want)
 	}
 	// Dense FFN everywhere, including on the DeltaNet layers.
@@ -225,11 +225,10 @@ func TestQwen38Real_gate(t *testing.T) {
 	}
 }
 
-// TestQwen38Real_oracle is the T3 numeric row: the released weights matched against an HF bf16 forward of the SAME weights,
-// pinned offline via scripts/pin_sequential_oracle.py (accelerate disk offload, the technique pin_qwen3next_real.py proved
-// on an 80B model). TestQwen38Real_gate above is coherence-only; this is the numeric reference. The released checkpoint is a
-// vision-language wrapper (Qwen3_5ForConditionalGeneration) though only the text path is used; the pin script loads it via
-// AutoModelForImageTextToText with pixel_values=None, the same shape mistral3's real-checkpoint gate needed.
+// TestQwen38Real_oracle is the numeric row: the released weights matched against a float64 reference forward (refforward) of
+// the same weights; the fixture is a go:generate line in refforward_goldens_realckpt_test.go. TestQwen38Real_gate above is
+// coherence-only. The released checkpoint is a vision-language wrapper (Qwen3_5ForConditionalGeneration); only its text path
+// is compared.
 //
 // int8, NOT int4 (docs/measurements/int4-neartie-laguna-qwen38-2026-09-18.md): the int4 gate had a reproducible divergence
 // at continuation[2], a near-tie in int4's coarser grid that shares its signature with Laguna's. int8 fits in 62 GB of RAM
@@ -240,5 +239,5 @@ func TestQwen38Real_oracle(t *testing.T) {
 	testgate.RequireHeavy(t)
 	ckpt := assetPath(t, "GOINFER_QWEN38")
 	realLogitOracleQuant(t, ckpt, "../testdata/qwen3_5_real_golden.json.gz", "qwen3_5", "qwen3_5",
-		"HF bf16 (Qwen/Qwen3.8-27B, Qwen3_5ForConditionalGeneration text path; full model via accelerate disk offload; int8 weights, f32 activations)", "int8")
+		"refforward float64 (Qwen/Qwen3.8-27B text path; int8 weights, f32 activations)", "int8")
 }

@@ -13,7 +13,7 @@
 // argmax, and the mean and worst KL(reference || arm) over the steps, which end at the reference's end of turn. A tower
 // arm inside its own noise arms is the decoder's sensitivity to a perturbation of that size; one above them costs more
 // than its size alone explains. Two controls come first: the reference's features again (zero) and the same features
-// negated (far from zero). A measurement; scripts/gs18g2_grade.py grades its GOINFER_G3_OUT lines.
+// negated (far from zero). A measurement; scripts/gs18g2_grade.py (removed; git history) grades its GOINFER_G3_OUT lines.
 //
 //	GOINFER_HEAVY_TESTS=1 GOINFER_G3_FEATS=<phase 1 file> [GOINFER_GEMMA3_4B=<dir>] [GOINFER_G3_BACKEND=metal] \
 //	  [GOINFER_G3_PROMPT=<text>] [GOINFER_G3_IMAGE=<label>] [GOINFER_G3_OUT=<jsonl>] \
@@ -89,7 +89,7 @@ func TestGemma3TowerSensitivity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	hidden := m.w.arch.HiddenDim
+	hidden := m.w.Arch.HiddenDim
 	n := len(cpuF) / hidden
 	fmt.Fprintf(os.Stderr, "[g3] %s on %s: decode path %s; %d soft tokens\n", filepath.Base(dir), backend, m.DecodePath(), n)
 
@@ -251,7 +251,7 @@ func TestGemma3TowerSensitivity(t *testing.T) {
 		fmt.Fprintf(os.Stderr, "[g3]   (its mean relative L2 from the CPU tower: %.3g)\n", sumRel/float64(n))
 		for seed := int64(1); seed <= 3; seed++ {
 			rng := rand.New(rand.NewSource(seed))
-			f := append([]float32(nil), cpuF...)
+			f := slices.Clone(cpuF)
 			for i := range n {
 				row := f[i*hidden : (i+1)*hidden]
 				noise := make([]float64, hidden)

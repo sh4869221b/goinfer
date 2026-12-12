@@ -1,6 +1,7 @@
 package decoder
 
 import (
+	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"slices"
 	"strings"
 	"testing"
@@ -26,16 +27,16 @@ func TestLFM2_arch(t *testing.T) {
 	if arch.AttnScale <= 0 {
 		t.Errorf("AttnScale = %v, want >0 (head_dim**-0.5)", arch.AttnScale)
 	}
-	if arch.lfm2 == nil {
+	if arch.LFM2 == nil {
 		t.Fatal("arch.lfm2 is nil")
 	}
-	if arch.lfm2.ConvLCache != 3 || arch.lfm2.ConvDim != 64 {
-		t.Errorf("conv geometry = {dim %d, K %d}, want {64, 3}", arch.lfm2.ConvDim, arch.lfm2.ConvLCache)
+	if arch.LFM2.ConvLCache != 3 || arch.LFM2.ConvDim != 64 {
+		t.Errorf("conv geometry = {dim %d, K %d}, want {64, 3}", arch.LFM2.ConvDim, arch.LFM2.ConvLCache)
 	}
 	// layer_types is what selects the mixer per layer; a loader that ignored it would run
 	// attention everywhere and still produce logits.
 	for i, wantConv := range []bool{true, true, false, true} {
-		if got := arch.isConvLayer(i); got != wantConv {
+		if got := arch.IsConvLayer(i); got != wantConv {
 			t.Errorf("isConvLayer(%d) = %v, want %v", i, got, wantConv)
 		}
 	}
@@ -69,8 +70,8 @@ func TestResolveArchitecture_guardFiresRed(t *testing.T) {
 	t.Run("missing_norm_eps_resolved_guard", func(t *testing.T) {
 		// validateResolved's own branch, reached directly — this is the one that covers
 		// families with no eps check of their own, which is the whole point of it existing.
-		a := &Architecture{Name: "probe", Norm: NormRMS, AttnScale: 0.25} // NormEps omitted
-		err := a.validateResolved()
+		a := &darch.Architecture{Name: "probe", Norm: darch.NormRMS, AttnScale: 0.25} // NormEps omitted
+		err := a.ValidateResolved()
 		if err == nil {
 			t.Fatal("validateResolved accepted NormEps=0 — the guard did not fire")
 		}
@@ -79,8 +80,8 @@ func TestResolveArchitecture_guardFiresRed(t *testing.T) {
 		}
 	})
 	t.Run("missing_attn_scale", func(t *testing.T) {
-		a := &Architecture{Name: "probe", Norm: NormRMS, NormEps: 1e-5} // AttnScale omitted
-		err := a.validateResolved()
+		a := &darch.Architecture{Name: "probe", Norm: darch.NormRMS, NormEps: 1e-5} // AttnScale omitted
+		err := a.ValidateResolved()
 		if err == nil {
 			t.Fatal("validateResolved accepted AttnScale=0 — the guard did not fire")
 		}
@@ -97,39 +98,41 @@ func TestResolveArchitecture_guardFiresRed(t *testing.T) {
 	})
 }
 
-// TestLFM2_declinesResidentRunner pins BOTH independent reasons LFM2 stays on the CPU. They
-// answer different questions and a future change could remove either one alone:
+// TestLFM2_residentEligibility pins LFM2's resident-runner eligibility:
 //
-//   - decodeRunnerEligible is the ARCH-SHAPE gate: 22 of 30 layers are a gated short conv with
-//     a rolling window that no uniform-layer runner can express, regardless of backend.
-//   - FeatShortConv is the BACKEND-CAPABILITY gate: nobody implements it, so all decline.
-//
-// The arch-shape half also feeds the capability matrix's GPU-resident column directly. Before
-// this was pinned, LFM2 fell through every switch arm in decodeRunnerEligible and the generated
-// matrix published "GPU-resident: yes" for a family no backend can run.
-func TestLFM2_declinesResidentRunner(t *testing.T) {
+//   - decodeRunnerEligible is true (short-convolution layers are bridged via OpShortConv).
+//   - FeatShortConv is declared in ResidentFeatures(); CUDA and Metal implement it, while
+//     WebGPU still declines it.
+func TestLFM2_residentEligibility(t *testing.T) {
 	arch, _, err := resolveArchitecture(representativeConfig("lfm2"))
 	if err != nil {
 		t.Fatalf("resolveArchitecture: %v", err)
 	}
-	if arch.decodeRunnerEligible() {
-		t.Error("decodeRunnerEligible() = true — LFM2's short-convolution layers are not bridged; " +
-			"the resident runner would treat its conv layers as attention")
+	if !decodeRunnerEligible(arch) {
+		t.Error("decodeRunnerEligible() = false — LFM2's short-convolution layers are bridged")
 	}
-	feats := arch.residentFeatures()
-	if !slices.Contains(feats, FeatShortConv) {
-		t.Errorf("residentFeatures() = %v, missing FeatShortConv — without it LFM2's profile is "+
-			"{FeatQKNorm}, which every backend implements, so all three would admit it", feats)
+	feats := arch.ResidentFeatures()
+	if !slices.Contains(feats, darch.FeatShortConv) {
+		t.Errorf("residentFeatures() = %v, missing FeatShortConv", feats)
 	}
-	for _, be := range []string{"cuda", "metal", "webgpu"} {
-		if missing := missingFeatures(feats, residentBackendFeatures[be]); len(missing) == 0 {
-			t.Errorf("%s reports no missing features for LFM2 — it must decline", be)
+	for _, be := range []struct {
+		name string
+		want bool
+	}{
+		{"cuda", true},
+		{"metal", true},
+		{"webgpu", false},
+	} {
+		why := Admit(AdmitFacts{Arch: arch, Backend: be.name, Residency: true}).Why
+		if (why == "") != be.want {
+			t.Errorf("%s Admit(lfm2).Why = %q, want admitted=%v", be.name, why, be.want)
 		}
 	}
 }
 
 // TestLFM2_textParity gates the whole LFM2 forward — both mixer kinds, QK-norm, GQA, SwiGLU,
-// the tied head — against an HF golden. Fixture: scripts/pin_lfm2_tiny.py.
+// the tied head — against the refforward golden. The checkpoint is committed; refforward's docs/anchors.md names its
+// pin script.
 //
 // The LAST-LOGIT COSINE is the load-bearing assertion here, not the continuation: this
 // tiny-random model emits a constant continuation (all 88s), which a broken forward could
@@ -137,13 +140,13 @@ func TestLFM2_declinesResidentRunner(t *testing.T) {
 // continuation is kept as a cheap regression tripwire, not as the proof.
 func TestLFM2_textParity(t *testing.T) {
 	textParity{
-		golden: "../testdata/lfm2_tiny_text_golden.json", ckpt: "../testdata/lfm2-tiny", pin: "scripts/pin_lfm2_tiny.py",
+		golden: "../testdata/lfm2_tiny_text_golden.json", ckpt: "../testdata/lfm2-tiny", pin: "the lfm2_tiny pin script (refforward's docs/anchors.md)",
 		label: "lfm2 text parity",
 		// A tiny-golden is SUB-T3 and the merge derives status from the method, so this lands as "experimental", the
 		// honest tier for a family whose only committed numeric gate is a seeded 4-layer fixture. The released
 		// LFM2.5-2.6B was differenced against HF by hand with no committed gate, so it is NOT claimed here.
 		row: func(t *testing.T, cos float64) {
-			emitParityRow(t, "lfm2", "tiny-golden", "HF f32 (lfm2-tiny seeded fixture)", 100.0, cos, cos)
+			emitParityRow(t, "lfm2", "tiny-golden", "refforward v0.9.0 f64, anchored to HF f32 (lfm2-tiny seeded fixture)", 100.0, cos, cos)
 		},
 	}.run(t)
 }

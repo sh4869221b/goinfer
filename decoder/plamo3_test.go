@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
 )
 
@@ -32,11 +33,11 @@ func TestPlamo3Parity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	a := m.w.arch
-	if a.RMSAddOne || a.NormPlacement != NormSandwich4 || !a.QKNorm || a.isGlobalLayer(0) || !a.isGlobalLayer(1) {
+	a := m.w.Arch
+	if a.RMSAddOne || a.NormPlacement != darch.NormSandwich4 || !a.QKNorm || a.IsGlobalLayer(0) || !a.IsGlobalLayer(1) {
 		t.Fatalf("incorrect descriptor: %+v", a)
 	}
-	if a.ropeMscale(0) != 1 || math.Abs(a.ropeMscale(1)-(1+0.1*math.Log(256))) > 1e-9 {
+	if a.RoPEMscale(0) != 1 || math.Abs(a.RoPEMscale(1)-(1+0.1*math.Log(256))) > 1e-9 {
 		t.Fatal("incorrect per-layer YaRN scale")
 	}
 	cache := m.NewCache(len(g.PromptIDs) + len(g.Continuation))
@@ -124,7 +125,7 @@ func TestPlamo3RejectsUnsupportedConfig(t *testing.T) {
 	}
 	for _, mutate := range []func(*Config){
 		func(c *Config) { c.PlamoLinearType = "fp8" },
-		func(c *Config) { c.PlamoWindowSize = 0 },
+		func(c *Config) { c.WindowSize = 0 },
 		func(c *Config) { c.RopeParameters = nil },
 		func(c *Config) { c.LayerTypes = []string{"mamba", "full_attention"} },
 	} {

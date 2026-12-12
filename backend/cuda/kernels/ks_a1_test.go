@@ -9,7 +9,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -185,7 +185,7 @@ type ksA1Arm struct {
 
 // TestKSA1_gemvTiming is A1-G0: every prototype checked against a float64 host reference (G-Q1's bar), then timed against
 // the shipped gemv_w8a8_g32 at the same shape and a streaming-read ceiling, kernels interleaved within each batch.
-// Run under the timing lock: python3 scripts/timing_lock.py run --label ks-a1-g0 -- go test -tags 'cuda goinfer_testhooks' -run TestKSA1_gemvTiming -v ./cuda/
+// Run under the timing lock: go run ./cmd/repotool timing-lock run --label ks-a1-g0 -- go test -tags 'cuda goinfer_testhooks' -run TestKSA1_gemvTiming -v ./cuda/
 func TestKSA1_gemvTiming(t *testing.T) {
 	if os.Getenv("GOINFER_KSA1_TIMING") == "" {
 		t.Skip("A1-G0 is a timed reading: set GOINFER_KSA1_TIMING=1 and run under the timing lock")
@@ -425,8 +425,8 @@ func TestKSA1_gemvTiming(t *testing.T) {
 			}
 		}
 		med := func(xs []float64) float64 {
-			s := append([]float64(nil), xs...)
-			sort.Float64s(s)
+			s := slices.Clone(xs)
+			slices.Sort(s)
 			return s[len(s)/2]
 		}
 		int8ms := med(times[0])
@@ -460,7 +460,7 @@ func TestKSA1_gemvTiming(t *testing.T) {
 		for n := range sums[kind] {
 			names = append(names, n)
 		}
-		sort.Strings(names)
+		slices.Sort(names)
 		best := math.Inf(1)
 		for _, n := range names {
 			fmt.Fprintf(os.Stderr, "  %s %-16s %.4f ms  /int8 %.4f (int8 %.4f)\n", kind, n, sums[kind][n], sums[kind][n]/base, base)

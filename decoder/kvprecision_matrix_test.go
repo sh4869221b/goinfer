@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,6 +33,21 @@ var kvMatrixFixtures = []struct{ group, dir string }{
 	{"Mamba-2 hybrid", "nemotron-tiny"},
 	{"short-conv hybrid", "lfm2-tiny"},
 	{"Gemma 4, MoE", "gemma4-moe-kv-tiny"},
+	{"Inkling 2, looped MoE", "inkling2-loop-tiny"},
+}
+
+// kvMatrixGGUF maps a fixture held as one .gguf under decoder/testdata to that file; the others are config directories under
+// the repo's testdata/.
+var kvMatrixGGUF = map[string]string{
+	"inkling2-loop-tiny": "testdata/inkling2-loop-tiny/inkling2-loop-tiny.gguf",
+}
+
+// kvMatrixFixturePath is the path a load of fixture dir opens.
+func kvMatrixFixturePath(dir string) string {
+	if p, ok := kvMatrixGGUF[dir]; ok {
+		return p
+	}
+	return filepath.Join("..", "testdata", dir)
 }
 
 var kvMatrixValues = []string{"auto", "f32", "f16", "i8"}
@@ -55,9 +71,7 @@ func kvMatrixOpts(p kvMatrixPathSpec, v string) Options {
 	o := Options{Backend: p.backend}
 	if p.backend == "cpu" {
 		o.Backend = ""
-		if v != "auto" {
-			o.KVQuant = v
-		}
+		o.KVQuant = v
 	} else {
 		o.KVPrecision = v
 	}
@@ -82,9 +96,20 @@ func (c kvMatrixCell) text() string {
 	return c.delivered
 }
 
-func kvMatrixArch(t *testing.T, dir string) *Architecture {
+func kvMatrixArch(t *testing.T, dir string) *darch.Architecture {
 	t.Helper()
-	cfg, err := loadConfig(os.DirFS(filepath.Join("..", "testdata", dir)), "config.json")
+	var cfg *Config
+	var err error
+	if p, ok := kvMatrixGGUF[dir]; ok {
+		g, gerr := OpenGGUFMmap(p)
+		if gerr != nil {
+			t.Fatalf("%s: %v", dir, gerr)
+		}
+		cfg, err = ggufConfig(g)
+		g.Close()
+	} else {
+		cfg, err = loadConfig(os.DirFS(filepath.Join("..", "testdata", dir)), "config.json")
+	}
 	if err != nil {
 		t.Fatalf("%s: config: %v", dir, err)
 	}
@@ -136,11 +161,10 @@ func TestKVPrecisionDelivered(t *testing.T) {
 			}
 			for _, v := range kvMatrixValues {
 				c := cells[[3]string{p.name, f.group, v}]
-				m, err := Load(filepath.Join("..", "testdata", f.dir), kvMatrixOpts(p, v))
-				var r *KVRefusal
+				m, err := Load(kvMatrixFixturePath(f.dir), kvMatrixOpts(p, v))
 				switch {
 				case c.refused:
-					if !errors.As(err, &r) {
+					if _, ok := errors.AsType[*KVRefusal](err); !ok {
 						t.Errorf("%s / %s / --kv %s: refused in the table, but Load returned %v", p.name, f.group, v, err)
 					}
 				case err != nil:
@@ -150,7 +174,7 @@ func TestKVPrecisionDelivered(t *testing.T) {
 						t.Errorf("%s / %s / --kv %s: CPUKVPrecision %q, the table says %q", p.name, f.group, v, got, c.delivered)
 					}
 					if c.delivered != kvPrecNone {
-						if got := kvQuantName(m.NewCache(1).quant); got != c.delivered {
+						if got := kvQuantName(m.NewCache(1).c.Quant); got != c.delivered {
 							t.Errorf("%s / %s / --kv %s: the cache is built %s, the table says %s", p.name, f.group, v, got, c.delivered)
 						}
 					}
@@ -209,6 +233,8 @@ func renderKVMatrix(cells map[[3]string]kvMatrixCell) []byte {
 	w("or the load **refuses** and says why; `auto` is the backend's pick, with the reason when it is not the request. `TestKVPrecisionDelivered`\n")
 	w("checks every cell, loads every CPU cell and checks the cache it builds, and fails a cell that moves from delivered back to refused.\n")
 	w("Each family is one tiny fixture under `testdata/`; the CPU column is the CPU (host) cache, which a load uses when no resident runner is active.\n")
+	w("The `auto` cells are what `goinfer-serve` and `goinfer-chat` build with `--kv auto` or no `--kv`; a library load that leaves\n")
+	w("`Options.KVQuant` empty keeps an f32 CPU cache.\n")
 	w("\n## Measured cost of the lossy cells\n\n")
 	w("- **int8 on CUDA** (the dense llama, mistral, qwen2, qwen3 and phi3 families): delivered on request, never an `auto` pick. G4 against an f32 cache,\n")
 	w("  teacher-forced on held-out prompt set B, with int8's prefill on the tensor-core tiles (nobara, RTX 2070 SUPER, driver 595.112.07, 2026-11-08):\n")
@@ -225,6 +251,15 @@ func renderKVMatrix(cells map[[3]string]kvMatrixCell) []byte {
 	w("  (nobara, RTX 2070 SUPER, driver 595.112.07, 2026-11-09; `docs/benchmarks.md` B2.1): 13 of 14 cells at or above 1.0 (phi3-mini faster by 6.7%% at 2048 keys and\n")
 	w("  11.5%% at 3900); the one cost is the 7B at 8,000 keys, 68.1 against 70.1 tok/s (0.972x, under the registered 0.98 bar: PARKED). The owner accepted that cost\n")
 	w("  for f16's halved KV memory (2026-11-10): `auto` stays f16 on CUDA, with no per-family rule.\n")
+	w("- **f16 on CUDA for `inkling2_loop`** (Inkling-2-Mini): `auto` is f16 by an owner decision of 2026-12-05, made over its quality gate's FAIL.\n")
+	w("  Teacher-forced against f32 KV, four prompts at about 3,900 tokens, 64 positions each (nobara, RTX 2070 SUPER, driver 620.70.06,\n")
+	w("  2026-12-04): mean KL 0.0110 nats against a 0.010 bar (FAIL; median 0.0014), 10 of 256 argmax flips (parked). Outputs differ from f32 KV.\n")
+	w("  It halves the KV (1.69 to 0.94 GiB at 4,096 positions), which buys about 7 expert-cache slots: 38 to 46 on that card, decode 14.95 to\n")
+	w("  15.98 tok/s. `--kv f32` keeps the f32 cache. `inkling2` keeps f32 under `auto`: nothing of it has been measured.\n")
+	w("- **f16 on the CPU** (`auto` for the families whose CPU attention reads an f16 cache): a maintainer decision of 2026-12-06, to halve the\n")
+	w("  KV bytes at long context and to match Metal and CUDA. Its quality gate against an f32 cache passed at 3,900 keys on Qwen2.5-Coder-0.5B\n")
+	w("  (`int4`) and Phi-3 mini (`q4k`), teacher-forced on held-out prompt set B (2026-11-23): `docs/measurements/cpu-kv-f16-2026-11-23/README.md`\n")
+	w("  and `docs/measurements/cpu-kv-f16-read-2026-11-23/README.md`. Those are the two models the gate has run on. `--kv f32` keeps the f32 cache.\n")
 	for _, p := range kvMatrixPaths {
 		w("\n## %s\n\n| family (fixture) |", p.name)
 		for _, v := range kvMatrixValues {
@@ -252,9 +287,9 @@ var kvMatrixRow = regexp.MustCompile(`^\| (.+) \(` + "`" + `[^` + "`" + `]+` + "
 func parseKVMatrix(md []byte) map[[3]string]string {
 	out := map[[3]string]string{}
 	path := ""
-	for _, ln := range strings.Split(string(md), "\n") {
-		if strings.HasPrefix(ln, "## ") {
-			path = strings.TrimPrefix(ln, "## ")
+	for ln := range strings.SplitSeq(string(md), "\n") {
+		if after, ok := strings.CutPrefix(ln, "## "); ok {
+			path = after
 			continue
 		}
 		m := kvMatrixRow.FindStringSubmatch(ln)

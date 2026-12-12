@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/townsendmerino/aikit/embed"
+	"github.com/townsendmerino/aikit/v2/gguf"
 )
 
 // loadG4 must assign l.LayerScalar (1, or blk.{i}.layer_output_scale.weight) BEFORE building the layer's gemma4MoEWeights,
@@ -22,7 +22,7 @@ func TestGemma4GGUF_moeLayerScalarMatchesLayer(t *testing.T) {
 	if err := os.WriteFile(path, tinyGemma4GGUF(gemma4Variants[0]), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	g, err := embed.OpenGGUFMmap(path)
+	g, err := gguf.OpenGGUFMmap(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,13 +41,13 @@ func TestGemma4GGUF_moeLayerScalarMatchesLayer(t *testing.T) {
 	}
 	for i := range w.Layers {
 		l := &w.Layers[i]
-		if l.gemma4moe == nil {
+		if l.Gemma4MoE == nil {
 			t.Fatalf("layer %d: no MoE branch — the fixture is not exercising the 26B path", i)
 		}
 		if l.LayerScalar == 0 {
 			t.Fatalf("layer %d: LayerScalar is 0 — the fixture's layer_output_scale did not load", i)
 		}
-		if got := l.gemma4moe.layerScalar; got != l.LayerScalar {
+		if got := l.Gemma4MoE.LayerScalar; got != l.LayerScalar {
 			t.Errorf("layer %d: MoE branch scales its output by %v, the layer's own scalar is %v — a stale copy "+
 				"taken before LayerScalar was assigned zeroes every MoE layer (the direct-load <pad> bug)", i, got, l.LayerScalar)
 		}

@@ -232,9 +232,10 @@ Chapter 5 turns to the other memory problem: the weights themselves.
 
 ## Try it
 
-Ask how the 1.5B would be placed on your machine (the reference is fetched on first use, about 1 GB):
+Fetch the 1.5B (about 1 GB; `fit` never downloads), then ask how it would be placed on your machine:
 
 ```sh
+goinfer-chat pull Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF:q4_k_m
 goinfer-chat fit hf:Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF:q4_k_m
 ```
 
@@ -244,5 +245,5 @@ reads `0.22 GB`, because Metal keeps the cache in f16. The rest of each line is 
 
 ---
 
-*Sources: `internal/app/serveapp/openai.go` (the decode mutex, the bounded queue, the 429), `internal/app/serveapp/main.go` (`--max-queue`, `--max-inflight`), `decoder/deltanet.go:deltaState`, [`docs/completed/qwen3_5_moe.md`](https://github.com/townsendmerino/goinfer/blob/main/docs/completed/qwen3_5_moe.md), `docs/ollama-chase.md`,
+*Sources: `internal/app/serveapp/openai.go` (the decode mutex, the bounded queue, the 429), `internal/app/serveapp/main.go` (`--max-queue`, `--max-inflight`), `internal/runtime/cpuengine/deltanet.go:DeltaState`, [`docs/completed/qwen3_5_moe.md`](https://github.com/townsendmerino/goinfer/blob/main/docs/completed/qwen3_5_moe.md), `docs/ollama-chase.md`,
 [`docs/api-tiers.md`](https://github.com/townsendmerino/goinfer/blob/main/docs/api-tiers.md) (`.giw-kv`), the performance queue (kept privately) (prefill baselines).*

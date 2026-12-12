@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -48,7 +49,7 @@ func TestGlmOcrResidentParityCUDA(t *testing.T) {
 	requireDeviceAndFixture(t, ckpt)
 	raw, err := os.ReadFile("../../testdata/glm_ocr_tiny_mrope_golden.json")
 	if err != nil {
-		t.Skipf("no m-RoPE golden: %v (run scripts/pin_glm_ocr_tiny.py)", err)
+		t.Skipf("no m-RoPE golden: %v (restore the committed file; its generator was removed and is in git history)", err)
 	}
 	var g glmOcrMRopeGolden
 	if err := json.Unmarshal(raw, &g); err != nil {
@@ -119,7 +120,7 @@ func TestGlmOcrResidentParityCUDA(t *testing.T) {
 			if err != nil {
 				t.Fatalf("cpu forward[%d]: %v", i, err)
 			}
-			cpu[i] = append([]float32(nil), lc...)
+			cpu[i] = slices.Clone(lc)
 		}
 		cr.Reset()
 		for i := range text {

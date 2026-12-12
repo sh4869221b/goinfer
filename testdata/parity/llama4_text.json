@@ -6,14 +6,14 @@
     "moe"
   ],
   "own": [
-    "decoder/forward_llama4.go",
-    "decoder/arch_llama4_text.go",
-    "decoder/gguf_build_llama4.go"
+    "internal/runtime/cpuengine/forward_llama4.go",
+    "internal/runtime/families/arch_llama4_text.go",
+    "internal/runtime/wbuild/gguf_build_llama4.go"
   ],
   "programs": [
     "testdata/llama4-tiny"
   ],
-  "deps_hash": "sha256:4be959b62b60d3e6ba990657fa7d07e80cfb7d8dbd2b54fb52af9272960bc113",
+  "deps_hash": "sha256:42cd8070cc9de7d9cc8ed1c59d0eed541465d3f644df34c8a1ddb9179d47cfdc",
   "status": "experimental",
   "validated_at": "3f23c96",
   "date": "2026-06-16",

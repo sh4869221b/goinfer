@@ -15,7 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -283,6 +283,7 @@ func TestPrefillLaunch_sequencesHoldTheGolden(t *testing.T) {
 	var lines []string
 	start := time.Now()
 	built, steps := 0, 0
+	unnamed, firstUnnamed := 0, ""
 	last := ""
 	for i, ld := range loads {
 		if f, _, _ := strings.Cut(ld.row, " "); f != last {
@@ -316,6 +317,12 @@ func TestPrefillLaunch_sequencesHoldTheGolden(t *testing.T) {
 			for _, c := range got {
 				key := ld.row + " " + c.name
 				lines = append(lines, key+" "+c.summary)
+				if i := slices.IndexFunc(c.trace, func(l string) bool { return strings.HasPrefix(l, "launch ?") }); i >= 0 {
+					if unnamed == 0 {
+						firstUnnamed = key + ": " + c.trace[i]
+					}
+					unnamed++
+				}
 				if *prefillLaunchDump != "" {
 					name := strings.NewReplacer("/", "_", " ", "__").Replace(key) + ".txt"
 					if err := os.WriteFile(filepath.Join(*prefillLaunchDump, name), []byte(strings.Join(c.trace, "\n")+"\n"), 0o644); err != nil {
@@ -329,6 +336,11 @@ func TestPrefillLaunch_sequencesHoldTheGolden(t *testing.T) {
 	t.Logf("%d loads, %d resident, %d with a step; %d lines in %s", len(loads), built, steps, len(lines), time.Since(start).Round(time.Second))
 	if built < 40 || steps < 10 {
 		t.Errorf("%d resident builds, %d with a step: a gate that barely runs covers little", built, steps)
+	}
+	// newLaunchTrace names a pipeline by its cudaResident field (a Pipeline, or an array of them, in the struct or one it
+	// embeds). Any other launch is recorded by an ordinal, which a different kernel in the same place would also get.
+	if unnamed > 0 {
+		t.Errorf("%d call(s) launch a pipeline that is no Pipeline field of cudaResident, so the golden cannot name it; first: %s", unnamed, firstUnnamed)
 	}
 	golden := sb2census.Golden("testdata", "cuda_prefill_launch")
 	if *prefillLaunchUpdate {
@@ -538,9 +550,19 @@ func newLaunchTrace(r *cudaResident) *launchTrace {
 			}
 		}
 	}
-	for i := range v.NumField() {
-		walk(v.Type().Field(i).Name, v.Field(i))
+	// A subsystem's fields sit in an embedded struct: descend into it, so each pipeline keeps its promoted name.
+	var fields func(v reflect.Value)
+	fields = func(v reflect.Value) {
+		for i := range v.NumField() {
+			sf := v.Type().Field(i)
+			if sf.Anonymous && sf.Type.Kind() == reflect.Struct {
+				fields(v.Field(i))
+				continue
+			}
+			walk(sf.Name, v.Field(i))
+		}
 	}
+	fields(v)
 	return t
 }
 
@@ -576,8 +598,8 @@ func (t *launchTrace) addr(a uint64) string {
 	if a == 0 {
 		return "null"
 	}
-	for i := len(t.allocs) - 1; i >= 0; i-- {
-		if x := t.allocs[i]; x.live && a >= x.base && a < x.base+uint64(max(x.n, 1)) {
+	for i, x := range slices.Backward(t.allocs) {
+		if x.live && a >= x.base && a < x.base+uint64(max(x.n, 1)) {
 			return fmt.Sprintf("a%d+%d", i, a-x.base)
 		}
 	}
@@ -662,7 +684,7 @@ func traceSummary(lines []string) string {
 	for k := range counts {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	var b strings.Builder
 	for _, k := range keys {
 		fmt.Fprintf(&b, "%s=%d ", k, counts[k])

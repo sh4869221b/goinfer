@@ -1,0 +1,24 @@
+{
+  "uses": [
+    "core",
+    "loaders",
+    "quant"
+  ],
+  "own": [
+    "internal/runtime/families/arch_aion.go",
+    "decoder/config/config_llama.go",
+    "decoder/aion_instruct_test.go"
+  ],
+  "deps_hash": "sha256:ab8c36a6079f764051d3f05bd91d5c73d7dc7965795d978959809866e6799da9",
+  "status": "experimental",
+  "validated_at": "d36dca34e",
+  "date": "2026-12-07",
+  "reference": "refforward v0.22.0 f64, anchored to the HF f32 golden from upstream modeling_aion_instruct.py (aion-instruct-tiny seeded fixture, transformers 5.16.1), not re-run",
+  "machine": "darwin-arm64",
+  "method": "tiny-golden",
+  "metrics": {
+    "argmax_pct": 100.0,
+    "cosine_min": 1.00000,
+    "cosine_mean": 1.00000
+  }
+}

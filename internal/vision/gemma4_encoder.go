@@ -7,9 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
+
+	"github.com/townsendmerino/aikit/v2/linalg/attn"
 )
 
 // Gemma 4's vision tower (the "gemma4" plain family — E2B/E4B/26B-A4B/31B, NOT the
@@ -196,7 +199,7 @@ func LoadGemma4Encoder(dir string, quant bool) (*Gemma4Encoder, error) {
 		if err != nil {
 			return nil
 		}
-		return append([]float32(nil), v...)
+		return slices.Clone(v)
 	}
 	scalar := func(name string) float32 {
 		v := get(name) // 0-dim tensor: no shape check, just want [1]
@@ -384,6 +387,9 @@ func (e *Gemma4Encoder) averagePool(h []float32, positionIDs [][2]int, np int) (
 	hidden, k := e.Cfg.HiddenSize, e.Cfg.PoolingKernelSize
 	maxX, maxY := 0, 0
 	for _, p := range positionIDs {
+		if p[0] < 0 || p[1] < 0 {
+			return nil, 0, 0, fmt.Errorf("vision: negative position id (%d,%d)", p[0], p[1])
+		}
 		if p[0] > maxX {
 			maxX = p[0]
 		}
@@ -498,11 +504,11 @@ func (e *Gemma4Encoder) attendInto(att, q, k, v []float32, np, hd, nH int, scale
 	hidden := e.Cfg.HiddenSize
 	attendHead := func(ws *encHeadScratch, mm func(a, b, dst []float32, M, K, N int), head int) error {
 		off := head * hd
-		linalg.GatherVBlockMajor(ws.kh, ws.vBlk, k, v, head, hd, hidden, np)
+		attn.GatherVBlockMajor(ws.kh, ws.vBlk, k, v, head, hd, hidden, np)
 		for i := range np {
 			copy(ws.qh[i*hd:(i+1)*hd], q[i*hidden+off:i*hidden+off+hd])
 		}
-		if !linalg.AttendTileFusedContractExp(mm, ws.qh, ws.kh, ws.vBlk, ws.ch, ws.fused, np, hd, np, scale, s.loFull, s.hiFull) {
+		if !attn.AttendTileFusedContractExp(mm, ws.qh, ws.kh, ws.vBlk, ws.ch, ws.fused, np, hd, np, scale, s.loFull, s.hiFull) {
 			return fmt.Errorf("vision: AttendTileFused declined for np=%d hd=%d — scratch sizing invariant violated", np, hd)
 		}
 		for i := range np {
@@ -528,9 +534,7 @@ func (e *Gemma4Encoder) attendInto(att, q, k, v []float32, np, hd, nH int, scale
 			if h0 >= h1 {
 				continue
 			}
-			wg.Add(1)
-			go func(w, h0, h1 int) {
-				defer wg.Done()
+			wg.Go(func() {
 				ws := &s.headPool[w]
 				for head := h0; head < h1; head++ {
 					if err := attendHead(ws, ws.mmWS.MatmulBT, head); err != nil {
@@ -538,7 +542,7 @@ func (e *Gemma4Encoder) attendInto(att, q, k, v []float32, np, hd, nH int, scale
 						return
 					}
 				}
-			}(w, h0, h1)
+			})
 		}
 		wg.Wait()
 		for _, err := range errs {
@@ -727,5 +731,6 @@ func rmsNormUnscaledRows(dst, x []float32, start, end, dim int, eps float64) {
 // Idempotent.
 func (e *Gemma4Encoder) Close() {
 	e.layers = nil
+	e.embedderProjW = linalg.WeightMat{}
 	e.maps.close()
 }

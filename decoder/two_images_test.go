@@ -13,11 +13,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/townsendmerino/goinfer/internal/runtime/rope"
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
 )
 
 // S11: two images in one prompt, against the
-// two-image goldens scripts/pin_two_images_tiny.py pinned from HF (transformers 5.15.0). Each layout is graded at the
+// two-image goldens refforward pins from HF (go generate -run refforward ./decoder/). Each layout is graded at the
 // family's existing single-image bar, at the last position and at every position; each planted defect must miss it.
 
 // twoImageLayout is one layout of a two-image golden.
@@ -49,7 +50,7 @@ func loadTwoImageGolden(t *testing.T, golden, ckpt string) twoImageGolden {
 	var g twoImageGolden
 	raw, err := readTwoImageGolden(golden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no golden %s: run scripts/pin_two_images_tiny.py", golden)
+		t.Skipf("no golden %s: run go generate -run refforward ./decoder/", golden)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -130,7 +131,7 @@ func TestTwoImages_gemma3(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	defer m.Close()
-	hidden := m.w.arch.HiddenDim
+	hidden := m.w.Arch.HiddenDim
 	const bar = 0.99 // TestGemma3VL_imageParity's (the batched-attention floor), with its exact last argmax
 	ctx := context.Background()
 	all := func(ids []int, spans []ImageSpan, feats []float32) [][]float32 {
@@ -207,7 +208,7 @@ func qwenTwoImages(t *testing.T, ckpt, golden string, bar float64, blindOK map[s
 		if err != nil {
 			t.Fatalf("prefillLogitsQwenVLSpans: %v", err)
 		}
-		last = append([]float32(nil), lg...)
+		last = slices.Clone(lg)
 		for range l.Continuation {
 			next := sampling.Argmax(lg)
 			cont = append(cont, next)
@@ -219,7 +220,7 @@ func qwenTwoImages(t *testing.T, ckpt, golden string, bar float64, blindOK map[s
 	}
 	for _, name := range []string{"interleaved", "adjacent"} {
 		l := g.Layouts[name]
-		pos, err := mropePositions(l.InputIDs, raw.ImageToken, l.GridTHW, merge)
+		pos, err := rope.MRoPEPositions(l.InputIDs, raw.ImageToken, l.GridTHW, merge)
 		if err != nil {
 			t.Fatalf("%s: mropePositions: %v", name, err)
 		}
@@ -235,7 +236,7 @@ func qwenTwoImages(t *testing.T, ckpt, golden string, bar float64, blindOK map[s
 		if !samePos(pos) {
 			t.Errorf("%s: m-RoPE positions differ from HF's", name)
 		}
-		if d := mropeDelta(pos, len(l.InputIDs)); d != l.RopeDelta {
+		if d := rope.MRoPEDelta(pos, len(l.InputIDs)); d != l.RopeDelta {
 			t.Errorf("%s: rope delta %d, HF %d", name, d, l.RopeDelta)
 		}
 		want := l.Logits[len(l.Logits)-1]
@@ -262,7 +263,7 @@ func qwenTwoImages(t *testing.T, ckpt, golden string, bar float64, blindOK map[s
 		red("features swapped", pos, lsw, csw)
 		if name == "adjacent" {
 			// (1) pairing: image B positioned as A's second temporal half.
-			paired := append([][3]int(nil), pos...)
+			paired := slices.Clone(pos)
 			sp := l.spansOf()
 			for k := 0; k < sp[1].Len; k++ {
 				a := pos[sp[0].Pos+k]
@@ -299,7 +300,7 @@ func TestTwoImages_gemma4Bidir(t *testing.T) {
 	}
 	defer m.Close()
 	const bar = 0.999 // TestGemma4VLBidir_imageParity's
-	hidden := m.w.arch.HiddenDim
+	hidden := m.w.Arch.HiddenDim
 	ctx := context.Background()
 	for _, name := range []string{"interleaved", "adjacent"} {
 		l := g.Layouts[name]
@@ -311,7 +312,7 @@ func TestTwoImages_gemma4Bidir(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		last := append([]float32(nil), lg...)
+		last := slices.Clone(lg)
 		var cont []int
 		for range l.Continuation {
 			next := sampling.Argmax(lg)
@@ -364,7 +365,7 @@ func TestTwoImages_reuse(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	defer m.Close()
-	rf := &fakeResident{vocab: m.w.arch.VocabSize}
+	rf := &fakeResident{vocab: m.w.Arch.VocabSize}
 	m.resident = rf
 	l := g.Layouts["interleaved"]
 	towerCalls := 0
@@ -394,8 +395,8 @@ func TestTwoImages_reuse(t *testing.T) {
 	if towerCalls != 1 || g1.PrefillReused != 0 {
 		t.Fatalf("turn 1: tower calls %d (want 1), PrefillReused %d (want 0)", towerCalls, g1.PrefillReused)
 	}
-	if len(m.resImgBlocks) != 2 {
-		t.Fatalf("turn 1 committed %d image blocks, want 2", len(m.resImgBlocks))
+	if len(m.boundBlocksForTest()) != 2 {
+		t.Fatalf("turn 1 committed %d image blocks, want 2", len(m.boundBlocksForTest()))
 	}
 	prompt2 := append(append(append([]int{}, l.InputIDs...), gen1...), l.InputIDs[len(l.InputIDs)-1])
 	// The bound each claim set reaches, read before any turn changes the record.

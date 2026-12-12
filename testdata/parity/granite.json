@@ -6,16 +6,17 @@
     "moe"
   ],
   "own": [
-    "decoder/arch_granite.go"
+    "internal/runtime/families/arch_granite.go",
+    "decoder/config/config_granite.go"
   ],
   "programs": [
     "testdata/granite-dense-tiny"
   ],
-  "deps_hash": "sha256:7657face958ec49727278a8dc19bb0f17135e493961ddd1864625fcb3f96586e",
+  "deps_hash": "sha256:3037818cb348ddce4e88f813379c7058a6e58342441bbd235f463573a66ad696",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (ibm-granite/granite-4.2-3b, GraniteForCausalLM)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (ibm-granite/granite-4.2-3b, GraniteForCausalLM)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

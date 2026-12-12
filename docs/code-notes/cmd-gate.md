@@ -331,6 +331,11 @@ group as one process per model family, so no process holds two large checkpoints
   Qwen3.6-35B, gpt-oss-20b, the 7-8B group, Gemma 4 E4B) each get a process; the 2-4B families with many tests (Gemma 3 4B, Qwen3-4B
   and its drafter, Qwen3-VL-2B, Qwen2.5-VL-3B, GLM-OCR, Gemma 4 E2B) also get one each, which keeps every process under about 20 min of
   test time; everything else, about 1.5B and smaller and the tiny fixtures, shares `small`.
+- **`small` runs only tests with a heavy check** (Francis, 2026-11-23, H1). The parity cell runs the whole package without the heavy
+  opt-in, so a test that reaches neither the `GOINFER_HEAVY_TESTS` name nor a `testgate.RequireHeavy` call (`reachesHeavyCheck`) ran
+  twice. `heavyMainGroups` leaves such a test to the parity cell (the partition's "parity cell only" line, the record's
+  `parity_only`), except the drain and fresh-process markers' tests, whose skip tokens the tier reconciles in the main group. Family
+  groups are not restricted. `docs/measurements/h1-heavy-tier-triage-2026-11-23.md` has the triage.
 - **Assignment is derived, not listed.** `testReachableLiterals` walks each test's body and every package-level declaration it names,
   transitively, and collects the string literals; an asset-registry key contributes its candidate paths. The test goes to the group of
   the highest-ranked family any literal matches. Matching by name over-approximates (a subtest label such as `"qwen3.6-35b-a3b"` in
@@ -344,7 +349,7 @@ group as one process per model family, so no process holds two large checkpoints
 - **An all-skip family process is noted, not vacuous.** A family whose checkpoints are absent (archived to `/srv/models`) skips whole;
   the tier's skip census names each test, as it did when those skips sat inside a half.
 - **Running one group:** `go run ./cmd/gate cuda-heavy -list` prints the partition; `-group <label>` runs chosen groups alone with
-  their memory sampled (under `timing_lock.py run` on the CUDA box).
+  their memory sampled (under `go run ./cmd/repotool timing-lock run` on the CUDA box).
 - **A single test can exceed the goal on its own.** Grouping cannot split one test. The 2026-10-15 readings are in
   `docs/measurements/b23-cuda-heavy-split-2026-10-15.md`.
 
@@ -363,6 +368,12 @@ Owner decision, Francis, 2026-11-21: option (c), both remedies, after the v0.25.
   about 12 min. The 131000 depth stays a by-hand measurement: its command is on the test's own doc comment.
   `TestHeavyPartition_cudaTreeFitsTheTable` holds the derived group to that one test, and
   `TestHeavyGroup_kv10RunsAloneAtTheGatesDepths` holds the depths.
+- **A logged reading, not a gate** (Francis, 2026-11-22, option b). The harness reads a frozen text and fails only on a NaN or Inf.
+  Its cosine verdict is a `GATE_READING` line, which `heavyProcLines` prints as `kv10 reading: ...` and keeps in the process's record
+  (`readings`). Any heavy test may print such a line; the record is `docs/measurements/kv10-2026-11/README.md`, "What FAILS means".
+- **Notices.** A `GATE_NOTICE` line (KV10 prints one when its reading moves from the recorded one) is shown as `<group> notice: ...`,
+  kept in the process's record row and the run record (`notices`), and listed in the verdict block's Notices. It never changes the
+  exit code or the label.
 
 ## ptxVersionRe (group 4 header)
 
@@ -532,7 +543,7 @@ was a strict SUBSET of CI's: no staticcheck at all, vet without the goinfer_test
 narrower packages, no build. So CI went red on `staticcheck -tags cuda` and stayed red for three
 commits, and running this gate — the thing you run INSTEAD of remembering — would not have caught
 it either. Adding staticcheck would fix the instance and leave the class open: the next check CI
-gains reopens the gap. So the list is DERIVED from .github/workflows/ci.yml by ci_checks.py, and a
+gains reopens the gap. So the list is DERIVED from .github/workflows/ci.yml by `go run ./cmd/repotool ci-checks`, and a
 check CI adds appears here with no edit to this file.
 ```
 

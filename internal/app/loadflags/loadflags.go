@@ -40,8 +40,12 @@ type Flags struct {
 	StreamWeights      bool                // --stream-weights
 	WeightCacheGB      float64             // --weight-cache
 	MoECacheExperts    bool                // --moe-cache-experts
+	MoECacheExpertsSet bool                // --moe-cache-experts was given on the command line, not left at its default
 	MoEExpertsUnpinned bool                // --moe-experts-unpinned
+	MoECPUMisses       bool                // --moe-cpu-misses
 	MoECacheSlots      int                 // --moe-cache-slots
+	NativeExperts      bool                // --native-experts
+	NativeExpertsSet   bool                // --native-experts was given on the command line, not left at its default
 	MoEPager           string              // --moe-pager
 	AcceptSlow         bool                // --accept-slow
 	EmbedInt4          bool                // --embed-int4
@@ -55,6 +59,8 @@ type Flags struct {
 	RecurrentStep      bool                // --recurrent-step
 	Gemma4Step         bool                // --gemma4-step
 	FlashDecodeSoftcap bool                // --flash-decode-softcap
+	FlashDecodeHD96    bool                // --flash-decode-hd96
+	FlashDecodeHD96Set bool                // --flash-decode-hd96 was given on the command line, not left at its default
 	RecurrentStepSet   bool                // --recurrent-step was given on the command line, not left at its default
 	Gemma4StepSet      bool                // --gemma4-step was given on the command line, not left at its default
 }
@@ -84,9 +90,13 @@ func register(fs *flag.FlagSet, app App, goos string, ggufDirect bool) *Flags {
 	fs.IntVar(&f.Ctx, "ctx", intDef("ctx"), use("ctx"))
 	fs.BoolVar(&f.StreamWeights, "stream-weights", boolDef("stream-weights"), use("stream-weights"))
 	fs.Float64Var(&f.WeightCacheGB, "weight-cache", floatDef("weight-cache"), use("weight-cache"))
-	fs.BoolVar(&f.MoECacheExperts, "moe-cache-experts", boolDef("moe-cache-experts"), use("moe-cache-experts"))
+	f.MoECacheExperts = boolDef("moe-cache-experts")
+	fs.Var(givenBool{&f.MoECacheExperts, &f.MoECacheExpertsSet}, "moe-cache-experts", use("moe-cache-experts"))
 	fs.BoolVar(&f.MoEExpertsUnpinned, "moe-experts-unpinned", boolDef("moe-experts-unpinned"), use("moe-experts-unpinned"))
+	fs.BoolVar(&f.MoECPUMisses, "moe-cpu-misses", boolDef("moe-cpu-misses"), use("moe-cpu-misses"))
 	fs.IntVar(&f.MoECacheSlots, "moe-cache-slots", intDef("moe-cache-slots"), use("moe-cache-slots"))
+	f.NativeExperts = boolDef("native-experts")
+	fs.Var(givenBool{&f.NativeExperts, &f.NativeExpertsSet}, "native-experts", use("native-experts"))
 	fs.StringVar(&f.MoEPager, "moe-pager", def("moe-pager"), use("moe-pager"))
 	fs.BoolVar(&f.AcceptSlow, "accept-slow", boolDef("accept-slow"), use("accept-slow"))
 	fs.Var(embedInt4Flag{f}, "embed-int4", use("embed-int4"))
@@ -97,6 +107,7 @@ func register(fs *flag.FlagSet, app App, goos string, ggufDirect bool) *Flags {
 	fs.BoolVar(&f.WindowedKV, "windowed-kv", boolDef("windowed-kv"), use("windowed-kv"))
 	fs.BoolVar(&f.MoEStep, "moe-step", boolDef("moe-step"), use("moe-step"))
 	fs.BoolVar(&f.FlashDecodeSoftcap, "flash-decode-softcap", boolDef("flash-decode-softcap"), use("flash-decode-softcap"))
+	fs.Var(givenBool{&f.FlashDecodeHD96, &f.FlashDecodeHD96Set}, "flash-decode-hd96", use("flash-decode-hd96"))
 	f.RecurrentStep, f.Gemma4Step = boolDef("recurrent-step"), boolDef("gemma4-step")
 	fs.Var(givenBool{&f.RecurrentStep, &f.RecurrentStepSet}, "recurrent-step", use("recurrent-step"))
 	fs.Var(givenBool{&f.Gemma4Step, &f.Gemma4StepSet}, "gemma4-step", use("gemma4-step"))
@@ -146,6 +157,8 @@ type ServeLoad struct {
 	KVShareOff    bool   // no request takes KV rows another conversation computed
 	KVHostBytes   int64  // the prefix-snapshot budget; 0 = off
 	KVDemote      bool   // keep a released conversation's rows under that budget
+	KVDiskBytes   int64  // local SSD spillover budget for evicted host prefix snapshots; 0 = off
+	KVDiskDir     string // directory for spilled KV snapshots; "" = os.TempDir()/goinfer-kvsnap
 	CPUBatch      int    // --cpu-batch: decoder.CPUBatchAuto, CPUBatchOn or CPUBatchOff
 }
 
@@ -161,30 +174,40 @@ func Resolve(f Flags, m Machine, ov Overrides) decoder.Options {
 		cpuKV = ov.Serve.KVQuant
 	}
 	o := decoder.Options{
-		Backend:               f.Backend,
-		BackendAuto:           f.Auto != nil,
-		Quant:                 or(ov.Quant, f.Quant),
-		LoRA:                  or(ov.LoRA, f.LoRA),
-		KVPrecision:           kv,
-		KVQuant:               CPUKV(or(ov.KVQuant, cpuKV), kv),
-		ResidentContext:       or(ov.Ctx, f.Ctx),
-		StreamWeights:         or(ov.Stream, f.StreamWeights),
-		WeightCacheBytes:      int64(or(ov.WeightCacheGB, f.WeightCacheGB) * 1e9),
-		MoECacheExperts:       f.MoECacheExperts,
-		MoEExpertsUnpinned:    f.MoEExpertsUnpinned,
-		MoECacheSlots:         f.MoECacheSlots,
-		MoEPager:              f.MoEPager,
-		AcceptSlowMoE:         f.AcceptSlow,
-		EmbedInt4:             or(ov.EmbedInt4, f.embedInt4()),
-		EmbedInt4Default:      ov.EmbedInt4 == nil && !f.EmbedInt4Set,
-		DisableFit:            !f.Fit,
-		ExactPrefill:          f.ExactPrefill,
-		ResidentWindowedKV:    f.WindowedKV,
-		ResidentMoEStep:       f.MoEStep,
-		ResidentRecurrentStep: f.RecurrentStep,
-		ResidentGemma4Step:    f.Gemma4Step,
-		FlashDecodeSoftcap:    f.FlashDecodeSoftcap,
-		Knobs:                 f.Knobs(),
+		Backend:                f.Backend,
+		BackendAuto:            f.Auto != nil,
+		Quant:                  or(ov.Quant, f.Quant),
+		LoRA:                   or(ov.LoRA, f.LoRA),
+		KVPrecision:            kv,
+		KVQuant:                CPUKV(or(ov.KVQuant, cpuKV), kv),
+		ResidentContext:        or(ov.Ctx, f.Ctx),
+		StreamWeights:          or(ov.Stream, f.StreamWeights),
+		WeightCacheBytes:       int64(or(ov.WeightCacheGB, f.WeightCacheGB) * 1e9),
+		MoECacheExperts:        f.MoECacheExperts,
+		MoECacheExpertsDefault: !f.MoECacheExpertsSet,
+		MoEExpertsUnpinned:     f.MoEExpertsUnpinned,
+		MoECPUMisses:           f.MoECPUMisses,
+		MoECacheSlots:          f.MoECacheSlots,
+		NativeExperts:          f.NativeExperts,
+		NativeExpertsDefault:   !f.NativeExpertsSet,
+		MoEPager:               f.MoEPager,
+		AcceptSlowMoE:          f.AcceptSlow,
+		EmbedInt4:              or(ov.EmbedInt4, f.embedInt4()),
+		EmbedInt4Default:       ov.EmbedInt4 == nil && !f.EmbedInt4Set,
+		DisableFit:             !f.Fit,
+		ExactPrefill:           f.ExactPrefill,
+		ResidentWindowedKV:     f.WindowedKV,
+		ResidentMoEStep:        f.MoEStep,
+		ResidentRecurrentStep:  f.RecurrentStep,
+		ResidentGemma4Step:     f.Gemma4Step,
+		FlashDecodeSoftcap:     f.FlashDecodeSoftcap,
+		FlashDecodeHD96:        f.FlashDecodeHD96,
+		Knobs:                  f.Knobs(),
+	}
+	// Left unset, the hd-96 flash-decode lane is on as the caller's default, which CUDA applies only at a context of at most 4096
+	// (decoder.Options.FlashDecodeHD96Default); given, it is that choice at any context.
+	if !f.FlashDecodeHD96Set {
+		o.FlashDecodeHD96, o.FlashDecodeHD96Default = true, true
 	}
 	if sv := ov.Serve; sv != nil {
 		o.ResidentKVSlots = sv.KVSessions
@@ -202,6 +225,8 @@ func Resolve(f Flags, m Machine, ov Overrides) decoder.Options {
 		o.KVShareOff = sv.KVShareOff
 		o.KVHostBytes = sv.KVHostBytes
 		o.KVDemote = sv.KVDemote
+		o.KVDiskBytes = sv.KVDiskBytes
+		o.KVDiskDir = sv.KVDiskDir
 		o.CPUBatchDecode = sv.CPUBatch
 	}
 	return o
@@ -297,21 +322,25 @@ func (f *Flags) Knobs() *decoder.Knobs {
 	if f.ExactPrefill || f.CPUExactPrefill {
 		fast = "0"
 	}
-	return &decoder.Knobs{"GOINFER_CPU_FAST_ATTENTION": fast}
+	k := decoder.Knobs{"GOINFER_CPU_FAST_ATTENTION": fast}
+	if f.Backend == "cpu" {
+		k["GOINFER_AMD64_ROW4"] = "1"
+	}
+	return &k
 }
 
-// CPUKV is the CPU KV cache precision: serve's deprecated --kv-quant when given, else --kv mapped onto the CPU cache: f16 and
-// i8 select those caches, and auto (the default) and f32 the f32 reference. auto moves to f16 only after the gates read.
+// CPUKV is the CPU KV cache precision: serve's deprecated --kv-quant when given, else --kv mapped onto the CPU cache: f32, f16
+// and i8 select those caches, and auto (the default) is passed on for the decoder to resolve per family (decoder.ResolveKV).
 // (Both Options fields remain; only the command line unified.)
 func CPUKV(kvQuant, kv string) string {
 	if kvQuant != "" {
 		return kvQuant
 	}
 	switch kv {
-	case "i8", "f16":
+	case "i8", "f16", "f32":
 		return kv
 	}
-	return "f32"
+	return "auto"
 }
 
 // quantFlag is --quant: a string flag that also records that it was given, so ExplicitQuant can tell

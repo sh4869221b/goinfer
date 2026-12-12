@@ -16,14 +16,14 @@ import (
 )
 
 // G-S14c1 and G-S14c2: Qwen3-ASR's decoder loads from the checkpoint's own layout (nested thinker_config,
-// tensors under thinker.*), its text path matches transformers, and the composition audio samples -> Go front end -> Go encoder and projector -> soft-token splice -> Go decoder matches
-// transformers' Qwen3ASRForConditionalGeneration on the same prompt. The checkpoint is testdata/qwen3asr-tiny (scripts/pin_qwen3asr_tiny.py).
+// tensors under thinker.*), its text path matches the reference, and the composition audio samples -> Go front end -> Go encoder and projector -> soft-token splice -> Go decoder matches
+// the refforward golden on the same prompt. The checkpoint is testdata/qwen3asr-tiny (golden: GOWORK=off go generate -run refforward ./multimodal/; fixture builder named in refforward's docs/anchors.md).
 
 func q3aGolden(t *testing.T) map[string][]byte {
 	t.Helper()
 	zr, err := zip.OpenReader(filepath.Join("..", "testdata", "qwen3asr-tiny", "golden.zip"))
 	if err != nil {
-		t.Skipf("no golden: %v", err)
+		t.Fatalf("no golden (%v); run GOWORK=off go generate -run refforward ./multimodal/", err)
 	}
 	defer zr.Close()
 	files := map[string][]byte{}
@@ -90,8 +90,8 @@ func loadTinyASR(t *testing.T) *Model {
 		t.Fatalf("Load: %v", err)
 	}
 	t.Cleanup(func() { m.Close() })
-	if m.w.arch.Name != "qwen3_asr" {
-		t.Fatalf("architecture %q, want qwen3_asr", m.w.arch.Name)
+	if m.w.Arch.Name != "qwen3_asr" {
+		t.Fatalf("architecture %q, want qwen3_asr", m.w.Arch.Name)
 	}
 	return m
 }
@@ -133,7 +133,7 @@ func qwen3ASRCompose(t *testing.T, m *Model, enc *audio.QwenASREncoder, files ma
 	if pos < 0 {
 		t.Fatal("no audio placeholder in the prompt")
 	}
-	hidden := m.w.arch.HiddenDim
+	hidden := m.w.Arch.HiddenDim
 	ctx := context.Background()
 	cache := m.NewCache(len(ids) + 9)
 	switch defect {

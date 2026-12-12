@@ -8,6 +8,7 @@ import (
 	"os"
 	"testing"
 
+	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
@@ -20,7 +21,7 @@ import (
 // and matches the HF float32 oracle. Also checks the Go byte-level tokenizer
 // reproduces GPT-2's ids (GPT-2 prepends no BOS).
 //
-// Regenerate:  ~/.venv-vl/bin/python scripts/pin_gpt2_real.py
+// Regenerate the golden: GOWORK=off go generate -tags realckpt -run refforward ./decoder/
 // (that script writes both the committed golden and the gitignored full-logit dump the cosine reads.)
 const (
 	gpt2ModelDir        = "../testdata/gpt2"
@@ -34,7 +35,7 @@ func TestGPT2_forwardParity(t *testing.T) {
 	}
 	raw, err := os.ReadFile(gpt2ForwardGolden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no GPT-2 golden at %s — regenerate with scripts/pin_llama_forward.py", gpt2ForwardGolden)
+		t.Skipf("no GPT-2 golden at %s — regenerate with go generate -tags realckpt -run refforward ./decoder/", gpt2ForwardGolden)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -64,17 +65,17 @@ func TestGPT2_forwardParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if m.w.arch.Name != "gpt2" {
-		t.Fatalf("resolved arch %q, want gpt2", m.w.arch.Name)
+	if m.w.Arch.Name != "gpt2" {
+		t.Fatalf("resolved arch %q, want gpt2", m.w.Arch.Name)
 	}
-	if m.w.arch.Norm != NormLayer {
+	if m.w.Arch.Norm != darch.NormLayer {
 		t.Errorf("expected LayerNorm")
 	}
-	if !m.w.arch.LearnedPosEmbed || !m.w.arch.NonGatedMLP || !m.w.arch.QKVBias || !m.w.arch.OutBias {
+	if !m.w.Arch.LearnedPosEmbed || !m.w.Arch.NonGatedMLP || !m.w.Arch.QKVBias || !m.w.Arch.OutBias {
 		t.Errorf("GPT-2 knobs wrong: learnedPos=%v nonGated=%v qkvBias=%v outBias=%v",
-			m.w.arch.LearnedPosEmbed, m.w.arch.NonGatedMLP, m.w.arch.QKVBias, m.w.arch.OutBias)
+			m.w.Arch.LearnedPosEmbed, m.w.Arch.NonGatedMLP, m.w.Arch.QKVBias, m.w.Arch.OutBias)
 	}
-	if !m.w.arch.TiedLMHead {
+	if !m.w.Arch.TiedLMHead {
 		t.Errorf("expected tied LM head (wte) for GPT-2")
 	}
 
@@ -122,7 +123,7 @@ func TestGPT2_forwardParity(t *testing.T) {
 	// Record the measured row (no-op unless GOINFER_MANIFEST_EMIT; skipped if anything above
 	// failed). Guarded on a real cosine: without the gitignored full-logit dump, fullCosine
 	// returns NaN and there is no cosine to record — the manifest must not bank a metric the
-	// run did not measure. Regenerate the dump with scripts/pin_gpt2_real.py.
+	// run did not measure. Regenerate the dump with the gpt2_real pin script (refforward's docs/anchors.md).
 	if !math.IsNaN(cos) {
 		emitParityRow(t, "gpt2", "full-forward-oracle", "HF f32 (GPT-2 small, 124M)", 100.0, cos, cos)
 	}

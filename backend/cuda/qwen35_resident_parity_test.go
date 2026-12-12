@@ -4,6 +4,7 @@ package cuda
 
 import (
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -45,6 +46,27 @@ func TestQwen35ResidentParityCUDA(t *testing.T) {
 	for _, fx := range []struct{ name, quant string }{
 		{"qwen3_5-tiny", "int8int8"},
 		{"qwen3_5_moe-tiny", "int4"},
+		{"olmicro-tiny", "int4"},
+		{"lfm3-tiny", "int4"},
+		{"spark2-5-tiny", "int4"},
+		{"glm4-tiny", "int4"},
+		{"exaone4-tiny", "int4"},
+		{"olmo2-tiny", "int4"},
+		{"granitemoe-tiny", "int4"},
+		{"starcoder2-tiny", "int4"},
+		{"gpt-bigcode-tiny", "int4"},
+		{"qwen1-tiny", "int4"},
+		{"arcee-tiny", "int4"},
+		{"seed-oss-tiny", "int4"},
+		{"ernie4-5-tiny", "int4"},
+		{"helium-tiny", "int4"},
+		{"stablelm-tiny", "int4"},
+		{"olmo-tiny", "int4"},
+		{"hunyuan-dense-tiny", "int4"},
+		{"olmoe-tiny", "int4"},
+		{"dots1-tiny", "int4"},
+		{"glm1-tiny", "int4"},
+		{"hunyuan-moe-tiny", "int4"},
 	} {
 		t.Run(fx.name, func(t *testing.T) {
 			qwen35ResidentParityCUDA(t, "../../decoder/testdata/"+fx.name, fx.quant)
@@ -57,10 +79,8 @@ func TestQwen35ResidentParityCUDA(t *testing.T) {
 
 func qwen35ResidentParityCUDA(t *testing.T, ckpt, quant string) {
 	if _, err := os.Stat(ckpt + "/model.safetensors"); err != nil {
-		// stat the WEIGHTS, not the directory: the fixture's config.json is committed while
-		// model.safetensors is gitignored, so a dir-existence guard would flip this skip into a
-		// hard failure on a fresh clone.
-		t.Skipf("no qwen3_5 fixture at %s (run scripts/pin_qwen3_5_forward.py [--moe]): %v", ckpt, err)
+		// Stat the weights, not the directory, so a partial or absent external fixture skips cleanly.
+		t.Skipf("no qwen3_5 fixture at %s (committed tiny fixtures are in decoder/testdata; refforward's docs/anchors.md names their pin script): %v", ckpt, err)
 	}
 	if v := os.Getenv("GOINFER_DNET_QUANT_CUDA"); v != "" {
 		quant = v
@@ -112,7 +132,7 @@ func qwen35ResidentParityCUDA(t *testing.T, ckpt, quant string) {
 			t.Fatalf("resident forward[%d]: %v", i, err)
 		}
 		if len(firstRun) < 16 {
-			firstRun = append(firstRun, append([]float32(nil), lr...))
+			firstRun = append(firstRun, slices.Clone(lr))
 		}
 		if argmaxF32(lc) == argmaxF32(lr) {
 			agree++
@@ -209,7 +229,7 @@ func olmoCPULogits(t *testing.T, ckpt, quant string) ([][]float32, int) {
 		if err != nil {
 			t.Fatalf("cpu forward[%d]: %v", i, err)
 		}
-		out[i] = append([]float32(nil), l...)
+		out[i] = slices.Clone(l)
 	}
 	return out, vocab
 }
@@ -236,7 +256,7 @@ func olmoCUDARun(t *testing.T, ckpt, quant string, cpu [][]float32, vocab, plant
 			t.Fatalf("resident forward[%d]: %v", i, err)
 		}
 		if len(opening) < 16 {
-			opening = append(opening, append([]float32(nil), lr...))
+			opening = append(opening, slices.Clone(lr))
 		}
 		if argmaxF32(cpu[i]) == argmaxF32(lr) {
 			p.agree++

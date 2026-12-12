@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/townsendmerino/goinfer/internal/testgate"
 )
 
 // KV3's gates for the row-batched exact attention (docs/measurements/kv3-tiled-exact-2026-10-13.md §3 and §6): G2b, G3 and G7.
@@ -52,7 +55,9 @@ func TestKV3Tiled_forcedRouteEqualsAttnBatched_tiny(t *testing.T) {
 				name := fmt.Sprintf("kv=%s gemm=%v n=%d", kv, gemm, n)
 				e := g.embs(g.tokens(n, n))
 				arm := func(force bool) ([]float32, kv0KV, int, int) {
-					prefillSplitKVForceForTest = force
+					// the reference arm is attn_batched: a layer the folded kernels serve takes them at every depth unless held to the bound
+					prefillSplitKVForceForTest, g.r.psFold.boundOnly = force, !force
+					defer func() { g.r.psFold.boundOnly = false }()
 					g.poison(n)
 					p0, m0 := g.r.psLaunches, g.r.fastGemmLaunches
 					lg := g.prefill(e, 0)
@@ -62,7 +67,7 @@ func TestKV3Tiled_forcedRouteEqualsAttnBatched_tiny(t *testing.T) {
 				got, gotKV, gotPS, _ := arm(true)
 				kv3NoNaN(t, name, want, wantKV)
 				if wantPS != 0 || gotPS == 0 {
-					t.Fatalf("%s: row-batched launch groups: %d unforced (want 0), %d forced (want some)", name, wantPS, gotPS)
+					t.Fatalf("%s: row-batched launch groups: %d in the reference arm (want 0), %d forced (want some)", name, wantPS, gotPS)
 				}
 				if gemm && n >= 512 && wantGemm == 0 {
 					t.Fatalf("%s: the tensor-core GEMM did not run: this arm is not the mixed class it names", name)
@@ -117,7 +122,7 @@ func TestKV3Tiled_batchedEqualsPerToken_tiny(t *testing.T) {
 			if err != nil {
 				t.Fatalf("per-token last row: %v", err)
 			}
-			want := append([]float32(nil), out...)
+			want := slices.Clone(out)
 			tp := time.Since(t0)
 			wantKV := g.snapshot(n)
 			kv3NoNaN(t, name, want, wantKV)
@@ -151,8 +156,8 @@ func TestKV3Tiled_pastBoundPromptRunsExact_tiny(t *testing.T) {
 		lg := g.prefill(e, 0)
 		return lg, g.snapshot(n), g.r.psLaunches - p0, g.r.fastGemmLaunches - m0
 	}
-	if _, _, ps, mma := pass(3900, true); ps != 0 || mma == 0 {
-		t.Fatalf("below the bound: %d row-batched groups (want 0), %d tensor-core launches (want some)", ps, mma)
+	if _, _, _, mma := pass(3900, true); mma == 0 {
+		t.Fatalf("below the bound: %d tensor-core launches (want some)", mma)
 	}
 	const n = 12400
 	want, wantKV, _, _ := pass(n, false)
@@ -195,7 +200,8 @@ func TestKV3Tiled_withoutTheRowKernelsTheExactPassDeclines(t *testing.T) {
 
 // TestKV3Tiled_spanScratchMatchesThePass (G7): the buffers a pass asks for are PrefillScratchBytes(M) plus
 // prefillSpanScratchPass(M, keys), exactly, for passes below and past the bound, fused-served and not; PrefillSpanScratchBytes, the
-// bound admission adds, is at least the pass's own figure.
+// bound admission adds, is at least the pass's own figure. With the levers off the layer takes the folded kernels at every depth
+// (foldEveryDepth), so every such pass must carry the score scratch and the bound must price it.
 func TestKV3Tiled_spanScratchMatchesThePass(t *testing.T) {
 	const base = "../../testdata/llama-attnfa-tiny"
 	requireDeviceAndFixture(t, base)
@@ -224,10 +230,11 @@ func TestKV3Tiled_spanScratchMatchesThePass(t *testing.T) {
 				} else {
 					fmt.Fprintf(os.Stderr, "[kv3-tiled] scratch levers=%v start=%d M=%d: %d B + span %d B = the pass's allocations\n", levers, start, M, base, span)
 				}
-				// the cases that must and must not carry the score scratch
-				routes := start+M > 12160 && (!levers || M < attnFusedMinRows)
+				// the cases that must and must not carry the score scratch: with no fused attention to serve the layer, every pass
+				// (the folded kernels at every depth); with it, only an exact pass past the bound
+				routes := !levers || (start+M > 12160 && M < attnFusedMinRows)
 				if (span > 0) != routes {
-					t.Errorf("levers=%v start=%d M=%d: span scratch %d B, want it present exactly when the pass is exact past the bound (%v)", levers, start, M, span, routes)
+					t.Errorf("levers=%v start=%d M=%d: span scratch %d B, want it present exactly when the pass takes the row kernels (%v)", levers, start, M, span, routes)
 				}
 			}
 		}
@@ -244,8 +251,9 @@ func TestKV3Tiled_spanScratchMatchesThePass(t *testing.T) {
 //
 //	GOINFER_HEAVY_TESTS=1 KV3_TILED_SPEED=1 go test -count=1 -timeout 20m -tags 'cuda goinfer_testhooks' -run '^TestKV3Tiled_forcedRouteOnGemma3$' -v ./cuda/
 func TestKV3Tiled_forcedRouteOnGemma3(t *testing.T) {
-	if os.Getenv("GOINFER_HEAVY_TESTS") == "" || os.Getenv("KV3_TILED_SPEED") == "" {
-		t.Skip("set GOINFER_HEAVY_TESTS=1 and KV3_TILED_SPEED=1")
+	testgate.RequireHeavy(t)
+	if os.Getenv("KV3_TILED_SPEED") == "" {
+		t.Skip("set KV3_TILED_SPEED=1")
 	}
 	path := modelPath("gemma-3-4b-it-Q4_K_M.gguf")
 	requireDeviceAndFile(t, path)
@@ -259,7 +267,7 @@ func TestKV3Tiled_forcedRouteOnGemma3(t *testing.T) {
 	fmt.Fprintf(os.Stderr, "[kv3-tiled] gemma-3-4b: %d-token lead prefilled in %.1f s\n", lead, time.Since(t0).Seconds())
 	var ref []float32
 	var refKV kv0KV
-	for pair := 0; pair < 3; pair++ {
+	for pair := range 3 {
 		for _, force := range []bool{false, true} {
 			prefillSplitKVForceForTest = force
 			p0 := g.r.psLaunches
@@ -294,8 +302,9 @@ func TestKV3Tiled_forcedRouteOnGemma3(t *testing.T) {
 //
 //	GOINFER_HEAVY_TESTS=1 KV3_TILED_REAL=1 go test -count=1 -timeout 60m -tags 'cuda goinfer_testhooks' -run '^TestKV3Tiled_batchedEqualsPerToken_real$' -v ./cuda/
 func TestKV3Tiled_batchedEqualsPerToken_real(t *testing.T) {
-	if os.Getenv("GOINFER_HEAVY_TESTS") == "" || os.Getenv("KV3_TILED_REAL") == "" {
-		t.Skip("set GOINFER_HEAVY_TESTS=1 and KV3_TILED_REAL=1")
+	testgate.RequireHeavy(t)
+	if os.Getenv("KV3_TILED_REAL") == "" {
+		t.Skip("set KV3_TILED_REAL=1")
 	}
 	n := 12400
 	if v := os.Getenv("KV3_TILED_N"); v != "" {
@@ -338,7 +347,7 @@ func TestKV3Tiled_batchedEqualsPerToken_real(t *testing.T) {
 			if err != nil {
 				t.Fatalf("per-token last row: %v", err)
 			}
-			want := append([]float32(nil), out...)
+			want := slices.Clone(out)
 			tp := time.Since(t0)
 			wantKV := g.snapshot(n)
 			kv3NoNaN(t, mdl.name+" per-token", want, wantKV)
@@ -384,5 +393,123 @@ func TestKV3Tiled_batchedEqualsPerToken_real(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// g46Depths are the prompt lengths G46 reads, from where the tensor-core GEMM's existing gate stops to the shared-memory bound
+// (splitKVRequired is false at every one of them, so the pass runs attn_batched and not the row kernels).
+var g46Depths = []int{4096, 6144, 8192, 10240, 12000, 12160}
+
+// g46Seeds are two independent prompts from the corpus stream.
+var g46Seeds = []int{4242, 9001}
+
+// TestG46_gemma3GEMMFidelityLadder is G46's gate (docs/measurements/g46-gemma3-gemm-fidelity-2026-10-21.md): Gemma-3-4B at default
+// settings, the batched prefill of each depth against the per-token path, last-row logits, cosine 0.99 and equal argmax. One per-token
+// pass per prompt supplies the reference at every depth. A levers-off control at the shortest and longest depth must read 0 logits
+// differing, so a nonzero reading elsewhere is the tensor-core GEMM's. The verdict line applies the registered rule.
+//
+//	GOINFER_HEAVY_TESTS=1 G46_REAL=1 go test -count=1 -timeout 30m -tags 'cuda goinfer_testhooks' -run '^TestG46_gemma3GEMMFidelityLadder$' -v ./backend/cuda/
+func TestG46_gemma3GEMMFidelityLadder(t *testing.T) {
+	testgate.RequireHeavy(t)
+	if os.Getenv("G46_REAL") == "" {
+		t.Skip("set G46_REAL=1")
+	}
+	path := modelPath("gemma-3-4b-it-Q4_K_M.gguf")
+	requireDeviceAndFile(t, path)
+	nMax := g46Depths[len(g46Depths)-1]
+	g := kv0LoadCtx(t, path, "f32", nMax+600, kv0TextTokens(t, path))
+	attn0, gemm0 := g.r.fastAttn, g.r.fastGemm
+	defer func() { g.r.fastAttn, g.r.fastGemm = attn0, gemm0 }()
+	if !gemm0 {
+		t.Fatalf("the tensor-core GEMM is off at load: the default arm would not read it")
+	}
+	// G46 reads the tensor-core GEMM beside attn_batched, as registered: the folded kernels, which write attn_batched's bits
+	// (TestKV3Families_forcedRouteEqualsAttnBatched), are held to the bound for this rig.
+	g.r.psFold.boundOnly = true
+	checkpoint := make(map[int]bool, len(g46Depths))
+	for _, d := range g46Depths {
+		if splitKVRequired(d) {
+			t.Fatalf("depth %d needs the row kernels: the ladder is below the bound", d)
+		}
+		checkpoint[d] = true
+	}
+
+	pass, ambiguous := true, false
+	start := time.Now()
+	for si, seed := range g46Seeds {
+		e := g.embs(g.tokens(nMax, seed))
+		g.poison(nMax)
+		want := make(map[int][]float32, len(g46Depths))
+		t0, last := time.Now(), time.Now()
+		for i := range nMax {
+			if err := g.ctx.Err(); err != nil {
+				t.Fatalf("seed %d per-token row %d: %v", seed, i, err)
+			}
+			if checkpoint[i+1] {
+				out, err := g.r.Forward(e[i], i)
+				if err != nil {
+					t.Fatalf("seed %d per-token row %d: %v", seed, i, err)
+				}
+				want[i+1] = slices.Clone(out)
+			} else if err := g.r.ForwardNoLogits(e[i], i); err != nil {
+				t.Fatalf("seed %d per-token row %d: %v", seed, i, err)
+			}
+			if time.Since(last) > 30*time.Second {
+				fmt.Fprintf(os.Stderr, "[g46] seed %d (%d of %d) per-token reference: %d of %d rows, %.0f s, run %.0f s\n",
+					seed, si+1, len(g46Seeds), i+1, nMax, time.Since(t0).Seconds(), time.Since(start).Seconds())
+				last = time.Now()
+			}
+		}
+		fmt.Fprintf(os.Stderr, "[g46] seed %d per-token reference: %d rows in %.1f s\n", seed, nMax, time.Since(t0).Seconds())
+
+		for di, d := range g46Depths {
+			if di == 0 || di == len(g46Depths)-1 {
+				g.r.fastAttn, g.r.fastGemm = false, false
+				g.poison(d)
+				p0, m0 := g.r.psLaunches, g.r.fastGemmLaunches
+				got := g.prefill(e[:d], 0)
+				ld, worst := kv0LogitsDiff(want[d], got)
+				fmt.Fprintf(os.Stderr, "[g46] control seed %d depth %d levers off: logits differing %d of %d (worst %.3g), %d row groups, %d tensor-core launches\n",
+					seed, d, ld, len(got), worst, g.r.psLaunches-p0, g.r.fastGemmLaunches-m0)
+				if ld != 0 || g.r.fastGemmLaunches != m0 {
+					t.Errorf("control seed %d depth %d: levers off must equal the per-token path bit for bit and launch no tensor-core GEMM (%d logits differ, %d launches): the harness cannot attribute a difference to the GEMM",
+						seed, d, ld, g.r.fastGemmLaunches-m0)
+					pass = false
+				}
+				g.r.fastAttn, g.r.fastGemm = attn0, gemm0
+			}
+			g.poison(d)
+			p0, m0 := g.r.psLaunches, g.r.fastGemmLaunches
+			t1 := time.Now()
+			got := g.prefill(e[:d], 0)
+			groups, gemm := g.r.psLaunches-p0, g.r.fastGemmLaunches-m0
+			if gemm == 0 {
+				t.Fatalf("seed %d depth %d: no tensor-core GEMM launch: the default arm did not run the path G46 reads", seed, d)
+			}
+			if groups != 0 {
+				t.Errorf("seed %d depth %d: %d row-kernel groups below the bound", seed, d, groups)
+				pass = false
+			}
+			cos, same := kv0Cosine(got, want[d]), kv0Argmax(got) == kv0Argmax(want[d])
+			ld, worst := kv0LogitsDiff(want[d], got)
+			kv3NoNaN(t, fmt.Sprintf("seed %d depth %d", seed, d), got, kv0KV{})
+			verdict := "PASS"
+			switch {
+			case cos < 0.99 || !same:
+				verdict, pass = "FAIL", false
+			case cos < 0.992:
+				verdict, ambiguous = "AMBIGUOUS", true
+			}
+			fmt.Fprintf(os.Stderr, "[g46] seed %d depth %5d: batched %.2f s, %d tensor-core launches; logits differing %d of %d (worst %.3g); cosine %.6f, argmax equal %v: %s\n",
+				seed, d, time.Since(t1).Seconds(), gemm, ld, len(got), worst, cos, same, verdict)
+		}
+	}
+	switch {
+	case !pass:
+		t.Errorf("G46 FAIL: a cell read under cosine 0.99 or with a different argmax, or a control did not hold (the cell lines above); run %.0f s", time.Since(start).Seconds())
+	case ambiguous:
+		t.Logf("G46 AMBIGUOUS: no cell under 0.99, at least one under 0.992; parked, read cell by cell; run %.0f s", time.Since(start).Seconds())
+	default:
+		t.Logf("G46 PASS: every cell at cosine 0.992 or better with equal argmax; run %.0f s", time.Since(start).Seconds())
 	}
 }

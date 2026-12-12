@@ -5,16 +5,17 @@
     "quant"
   ],
   "own": [
-    "decoder/arch_mistral3.go"
+    "internal/runtime/families/arch_mistral3.go",
+    "decoder/config/config_llama.go"
   ],
   "programs": [
     "testdata/ministral3-tiny"
   ],
-  "deps_hash": "sha256:340f2b899f2560bcf2151f719b24b4419167e271e67582621585d90441c4cafe",
+  "deps_hash": "sha256:9e2b8ac6b9bf13c09de7ce647403d35ff76d641c2d813ebc6a278771d1fffe66",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (Ministral-3-3b-Instruct-2512-BF16, Mistral3ForConditionalGeneration text path)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (Ministral-3-3b-Instruct-2512-BF16, Mistral3ForConditionalGeneration text path)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

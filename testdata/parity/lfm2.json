@@ -4,24 +4,25 @@
     "loaders"
   ],
   "own": [
-    "decoder/lfm2.go",
-    "decoder/forward_lfm2.go",
-    "decoder/arch_lfm2.go",
-    "decoder/island.go"
+    "internal/runtime/cpuengine/lfm2.go",
+    "internal/runtime/cpuengine/forward_lfm2.go",
+    "internal/runtime/families/arch_lfm2.go",
+    "internal/runtime/giwcodec/island.go",
+    "decoder/config/config_lfm2.go"
   ],
   "programs": [
     "testdata/lfm2-tiny"
   ],
-  "deps_hash": "sha256:bb46c795b63c3af5b3a545e564153ace4a5a66005e5af89abca8ae32743c93a5",
+  "deps_hash": "sha256:d87c00dffe8da7c62126bb546e6fedf38f28a64f90899f7a6d53ac97beac15ae",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (LFM2.5-2.6B, Lfm2ForCausalLM)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (LFM2.5-2.6B, Lfm2ForCausalLM)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {
     "argmax_pct": 100.0,
-    "cosine_min": 1.00000,
-    "cosine_mean": 1.00000
+    "cosine_min": 1.0,
+    "cosine_mean": 1.0
   }
 }

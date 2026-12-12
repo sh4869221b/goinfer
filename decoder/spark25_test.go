@@ -8,6 +8,7 @@ import (
 	"os"
 	"testing"
 
+	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
 )
 
@@ -16,7 +17,7 @@ import (
 // output gate, 1:3 sliding:full interleave with per-layer-type partial RoPE, and a GATED MLP
 // using exact-erf GELU (gegluExact) — against a tiny-random HF oracle (the real
 // modeling_spark.py, trust_remote_code, run under transformers==4.57.1 — see
-// scripts/pin_spark2_5_tiny.py's own doc comment for why that exact version is required).
+// the spark2_5_tiny pin script (refforward's docs/anchors.md)'s own doc comment for why that exact version is required).
 //
 // The fixture deliberately decouples head_dim (32) from hidden_size/num_heads (64/4=16), matching
 // the real checkpoint's own decoupling (head_dim 256, hidden/heads = 2560/16 = 160) — a loader
@@ -24,7 +25,7 @@ import (
 func TestSpark25Tiny_textParity(t *testing.T) {
 	raw, err := os.ReadFile("testdata/spark2_5_tiny_text_golden.json")
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skip("no golden — run scripts/pin_spark2_5_tiny.py under a transformers==4.57.1 venv")
+		t.Skip("no golden — run go generate -run refforward ./decoder/")
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -41,30 +42,30 @@ func TestSpark25Tiny_textParity(t *testing.T) {
 	}
 	const ckpt = "testdata/spark2-5-tiny"
 	if _, err := os.Stat(ckpt); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no tiny checkpoint (%s) — run scripts/pin_spark2_5_tiny.py", ckpt)
+		t.Skipf("no tiny checkpoint (%s) — restore the committed fixture (built by its pin script; refforward's docs/anchors.md names it)", ckpt)
 	}
 	m, err := Load(ckpt, Options{Quant: "f32"})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 	defer m.Close()
-	if m.w.arch.Name != "spark2_5" {
-		t.Fatalf("arch = %q, want spark2_5", m.w.arch.Name)
+	if m.w.Arch.Name != "spark2_5" {
+		t.Fatalf("arch = %q, want spark2_5", m.w.Arch.Name)
 	}
-	if m.w.arch.HeadDim != 32 {
+	if m.w.Arch.HeadDim != 32 {
 		t.Fatalf("HeadDim = %d, want 32 (decoupled from hidden/heads=16 — a wrong value means the "+
-			"loader silently fell back to hidden/heads instead of reading the explicit head_dim)", m.w.arch.HeadDim)
+			"loader silently fell back to hidden/heads instead of reading the explicit head_dim)", m.w.Arch.HeadDim)
 	}
-	if m.w.arch.AttnGate != GateSigmoid {
-		t.Fatalf("AttnGate = %v, want GateSigmoid", m.w.arch.AttnGate)
+	if m.w.Arch.AttnGate != darch.GateSigmoid {
+		t.Fatalf("AttnGate = %v, want GateSigmoid", m.w.Arch.AttnGate)
 	}
-	if m.w.arch.NormPlacement != NormPre2 {
+	if m.w.Arch.NormPlacement != darch.NormPre2 {
 		t.Fatalf("NormPlacement = %v, want NormPre2 (sequential) — Spark-X2.5 is NOT Cohere's "+
-			"parallel block, despite the audit's original claim; see spark25Architecture's doc comment", m.w.arch.NormPlacement)
+			"parallel block, despite the audit's original claim; see spark25Architecture's doc comment", m.w.Arch.NormPlacement)
 	}
-	if m.w.arch.TiedLMHead {
+	if m.w.Arch.TiedLMHead {
 		t.Fatal("fixture resolved as tied; it is built untied on purpose (tie_word_embeddings=False — " +
-			"see pin_spark2_5_tiny.py's own note on why), so a tied read here means the config was misparsed")
+			"see the spark2_5_tiny pin script (refforward's docs/anchors.md)'s own note on why), so a tied read here means the config was misparsed")
 	}
 
 	cache := m.NewCache(len(g.PromptIDs) + g.NNew)

@@ -62,7 +62,7 @@ func TestKVCache_TruncateTo_kvShared(t *testing.T) {
 	const layers, kvHeads, headDim = 3, 1, 4
 	kvDim := kvHeads * headDim // nominal = 4
 	c := NewKVCache(layers, kvHeads, headDim, 0, 8, nil)
-	c.manualPos = true                  // gemma4 advances pos explicitly
+	c.c.ManualPos = true                // gemma4 advances pos explicitly
 	narrow := []float32{1, 2, 3, 4}     // layer 0: width 4 (== nominal kvDim)
 	wide := []float32{1, 2, 3, 4, 5, 6} // layer 1: width 6 (per-layer head_dim ≠ nominal)
 	for range 5 {
@@ -138,7 +138,7 @@ func TestSession_reuseParity(t *testing.T) {
 	if len(first) == 0 {
 		t.Fatal("first generation produced no tokens")
 	}
-	ext := append(append([]int(nil), prompt...), first...) // prompt + generated
+	ext := append(slices.Clone(prompt), first...) // prompt + generated
 	stream, g2 := sess.Generate(ctx, ext, 6, greedy)
 	var reused []int
 	for id := range stream {
@@ -186,7 +186,7 @@ func TestSession_snapshotRoundTrip(t *testing.T) {
 	prompt := []int{1, 100, 200, 300, 400}
 	sess := m.NewSession(0)
 	gen(t, func() (<-chan int, *Generation) { return sess.Generate(ctx, prompt, 5, greedy) })
-	seq := append([]int(nil), sess.Tokens()...)
+	seq := slices.Clone(sess.Tokens())
 
 	blob := sess.Snapshot("roundtrip")
 	restored, err := m.LoadSession(blob, "roundtrip") // matching id passes the identity guard
@@ -218,7 +218,7 @@ func TestLoadSession_rejectsCorrupt(t *testing.T) {
 	// ever sets s.tokens = seq clamped to s.cache.Pos(). The rings themselves stay unpopulated
 	// (count=0), which the M17 "never-written ring" case (kvsnapshot.go) accepts independent of pos.
 	sess.tokens = []int{1, 2, 3}
-	sess.cache.pos = len(sess.tokens) // KV rings unwritten; only the token/pos pairing matters here
+	sess.cache.c.PosN = len(sess.tokens) // KV rings unwritten; only the token/pos pairing matters here
 	blob := sess.Snapshot("model-A")
 
 	if _, err := m.LoadSession(blob, ""); err != nil {
@@ -227,16 +227,91 @@ func TestLoadSession_rejectsCorrupt(t *testing.T) {
 	if _, err := m.LoadSession(blob, "model-A"); err != nil {
 		t.Fatalf("clean blob, matching id should load: %v", err)
 	}
-	var se *SnapshotError
-	if _, err := m.LoadSession(blob, "model-B"); !errors.As(err, &se) {
+	_, err := m.LoadSession(blob, "model-B")
+	if _, ok := errors.AsType[*SnapshotError](err); !ok {
 		t.Fatalf("identity mismatch: got %v, want *SnapshotError", err)
 	}
-	bad := append([]byte(nil), blob...)
+	bad := slices.Clone(blob)
 	bad[len(bad)-1] ^= 0xff // corrupt the CRC word
-	if _, err := m.LoadSession(bad, ""); !errors.As(err, &se) {
+	_, err = m.LoadSession(bad, "")
+	if _, ok := errors.AsType[*SnapshotError](err); !ok {
 		t.Fatalf("corrupt blob: got %v, want *SnapshotError", err)
 	}
-	if _, err := m.LoadSession([]byte("nope"), ""); !errors.As(err, &se) {
+	_, err = m.LoadSession([]byte("nope"), "")
+	if _, ok := errors.AsType[*SnapshotError](err); !ok {
 		t.Fatalf("garbage blob: got %v, want *SnapshotError", err)
+	}
+}
+
+// TestSession_recoveredPanicReconciles: a LogitProcessor that panics with a non-runtime value ends the turn with an error
+// (runGen recovers it), and the session's token record must still describe what its KV holds. Before the bookkeeping was
+// deferred, the panic skipped it: the session kept the previous turn's tokens over this turn's rows, and a third turn
+// extending the previous one reused rows computed for other tokens.
+func TestSession_recoveredPanicReconciles(t *testing.T) {
+	m, _ := tinyLlamaModel(t)
+	ctx := context.Background()
+	greedy := SamplingParams{}
+
+	s := m.NewSession(0)
+	turn1 := []int{1, 2, 3, 4, 5, 6}
+	gen(t, func() (<-chan int, *Generation) { return s.Generate(ctx, turn1, 4, greedy) })
+
+	// Turn 2 diverges after two tokens and is longer than turn 1, so its rows cover turn 1's prefix positions.
+	turn2 := []int{1, 2, 9, 10, 11, 12, 13, 14}
+	steps := 0
+	sp := SamplingParams{LogitProcessor: func(generated []int, logits []float32) {
+		if steps++; steps == 2 {
+			panic("processor failed")
+		}
+	}}
+	ch, g := s.Generate(ctx, turn2, 4, sp)
+	for range ch {
+	}
+	if g.Err() == nil {
+		t.Fatal("the panicking processor did not end the turn with an error")
+	}
+	toks := s.Tokens()
+	if n := s.cache.Pos(); len(toks) != n || !slices.Equal(toks[:min(len(toks), len(turn2))], turn2[:min(len(toks), len(turn2))]) {
+		t.Errorf("after a recovered panic the session records %v over a KV of %d positions written for %v", toks, n, turn2)
+	}
+
+	turn3 := append(slices.Clone(turn1), 7)
+	got := gen(t, func() (<-chan int, *Generation) { return s.Generate(ctx, turn3, 6, greedy) })
+	fresh := m.NewSession(0)
+	want := gen(t, func() (<-chan int, *Generation) { return fresh.Generate(ctx, turn3, 6, greedy) })
+	if !slices.Equal(got, want) {
+		t.Errorf("the turn after a recovered panic decodes %v, a fresh session %v", got, want)
+	}
+}
+
+// TestGenerate_outOfRangeIDRefused: a prompt id outside the embedding table, too large or negative, ends Model.Generate and
+// Session.Generate with an error before any forward, instead of an index panic that runGen re-panics and that ends the
+// process. A warm session that refuses one keeps its tokens.
+func TestGenerate_outOfRangeIDRefused(t *testing.T) {
+	m, _ := tinyLlamaModel(t)
+	ctx := context.Background()
+	vocab := m.w.Embed.Rows()
+	run := func(ch <-chan int, g *Generation) error {
+		for range ch {
+		}
+		return g.Err()
+	}
+	s := m.NewSession(0)
+	gen(t, func() (<-chan int, *Generation) { return s.Generate(ctx, []int{1, 2, 3}, 3, SamplingParams{}) })
+	warm := slices.Clone(s.Tokens())
+	for _, bad := range []int{vocab, -1} {
+		prompt := []int{1, 2, 3, bad}
+		if err := run(m.Generate(ctx, prompt, 2, SamplingParams{})); err == nil {
+			t.Errorf("Model.Generate accepted id %d", bad)
+		}
+		if err := run(s.Generate(ctx, prompt, 2, SamplingParams{})); err == nil {
+			t.Errorf("Session.Generate accepted id %d", bad)
+		}
+		if !slices.Equal(s.Tokens(), warm) {
+			t.Errorf("a refused id %d changed the warm session's tokens to %v, want %v", bad, s.Tokens(), warm)
+		}
+	}
+	if err := run(m.Generate(ctx, []int{0, vocab - 1}, 2, SamplingParams{})); err != nil {
+		t.Errorf("the table's first and last rows were refused: %v", err)
 	}
 }

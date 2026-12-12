@@ -2,12 +2,12 @@ package vision
 
 import (
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"testing"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 // G-S2a: a device tower built from these exports runs the
@@ -39,7 +39,7 @@ func bitEqual(t *testing.T, what string, got, want []float32) {
 func TestQwen3Export_recomposesForward(t *testing.T) {
 	const ckpt = "testdata/qwen35vl-vision-tiny"
 	if _, err := os.Stat(ckpt); err != nil {
-		t.Skipf("no %s", ckpt)
+		t.Fatalf("no %s (%v); restore the committed fixture (refforward's docs/anchors.md names its pin script)", ckpt, err)
 	}
 	g := readQwen3Golden(t, "testdata/qwen35vl_vision_golden.json")
 	e, err := LoadQwen3VisionEncoder(ckpt, false)
@@ -50,7 +50,7 @@ func TestQwen3Export_recomposesForward(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rng := rand.New(rand.NewSource(7))
+	rng := rand.New(rand.NewPCG(7, 0))
 	randomise(rng, e.posEmbed, e.mergerLNw)
 	for _, b := range w.Blocks {
 		randomise(rng, b.Norm1W, b.Norm1B, b.Norm2W, b.Norm2B)
@@ -123,7 +123,7 @@ func TestGlmOcrExport_recomposesForward(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rng := rand.New(rand.NewSource(11))
+	rng := rand.New(rand.NewPCG(11, 0))
 	randomise(rng, e.postNormW, e.mLNw)
 	for _, b := range w.Blocks {
 		randomise(rng, b.Norm1W, b.Norm2W, b.QNorm, b.KNorm)

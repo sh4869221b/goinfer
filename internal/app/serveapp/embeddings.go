@@ -1,15 +1,21 @@
 package serveapp
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"slices"
+	"sync"
 
-	"github.com/townsendmerino/aikit/encoder"
+	"github.com/townsendmerino/aikit/v2/encoder"
+	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/app/serveapp/embedders"
+	"github.com/townsendmerino/goinfer/internal/app/serveapp/media"
 )
 
 // embedReq is the subset of the OpenAI /v1/embeddings request we honor, plus the
@@ -22,17 +28,19 @@ type embedReq struct {
 	Dimensions     *int            `json:"dimensions"`      // optional: truncate (then renormalize)
 	InputType      string          `json:"input_type"`      // extension: "query" | "document" (default)
 	Task           string          `json:"task"`            // extension: a named task prompt of a model that has them, or "none"
+	Truncate       bool            `json:"truncate"`        // extension (TEI, Ollama): cut a text input over the limit instead of refusing it
 	User           string          `json:"user"`            // accepted, ignored
 }
 
-// taskEmbedder is the optional capability of an embedder whose quality depends on a named task prompt (EmbeddingGemma
-// 2's prompts, from its config_sentence_transformers.json). The handler then chooses the prompt (embedTask) instead
-// of the query/document flag, and echoes the one it applied.
-type taskEmbedder interface {
-	PromptNames() []string
-	PromptText(name string) (string, error)
-	EncodeTasks(texts []string, prompt string) ([][]float32, []int, error)
-}
+type (
+	taskEmbedder = media.TaskEmbedder
+	// truncatingTaskEmbedder cuts an input over its limit for a request with truncate; an embedder that isn't one
+	// ignores truncate (the aikit and decoder encoders already cut at their max length).
+	truncatingTaskEmbedder = media.TruncatingTaskEmbedder
+	audioEmbedder          = media.AudioEmbedder
+	imageEmbedder          = media.ImageEmbedder
+	embedItem              = media.EmbedItem
+)
 
 // embedTask picks the prompt a taskEmbedder applies: an explicit task names one
 // of the model's prompts ("none" for none); else input_type maps onto the model's own "query" and "document" prompts;
@@ -67,23 +75,21 @@ func embedTask(te taskEmbedder, task, inputType string) (string, error) {
 // vectors before writing a byte. maxEmbedInputs matches OpenAI's per-request batch cap; maxEmbedInputBytes bounds a
 // single input to text sizes (an embedding input is a query or passage, not a document dump).
 const (
-	maxEmbedInputs     = 2048
-	maxEmbedInputBytes = 1 << 20 // 1 MiB
+	maxEmbedInputs     = media.MaxEmbedInputs
+	maxEmbedInputBytes = media.MaxEmbedInputBytes
+	maxEmbedImages     = media.MaxEmbedImages
+	maxEmbedImageBytes = media.MaxEmbedImageBytes
+	maxEmbedAudio      = media.MaxEmbedAudio
 )
 
-// checkEmbedInputBounds rejects a request whose input count or any single input exceeds the caps above,
-// so the handler's allocation is bounded before EncodeBatch runs.
-func checkEmbedInputBounds(inputs []string) error {
-	if len(inputs) > maxEmbedInputs {
-		return fmt.Errorf("too many inputs: %d (max %d per request)", len(inputs), maxEmbedInputs)
-	}
-	for i, in := range inputs {
-		if len(in) > maxEmbedInputBytes {
-			return fmt.Errorf("input %d is %d bytes, exceeds the %d-byte per-input limit", i, len(in), maxEmbedInputBytes)
-		}
-	}
-	return nil
-}
+var (
+	checkEmbedInputBounds = media.CheckEmbedInputBounds
+	parseEmbedItems       = media.ParseEmbedItems
+	decodeEmbedImage      = media.DecodeEmbedImage
+	decodeEmbedAudio      = media.DecodeEmbedAudio
+	embedMedia            = media.EmbedMedia
+	encodeMediaItems      = media.EncodeMediaItems
+)
 
 // handleEmbeddings serves POST /v1/embeddings. Vectors are L2-normalized (so cosine
 // is a dot product, matching OpenAI's unit-length outputs); an optional dimensions
@@ -98,6 +104,11 @@ func (s *server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "no embedding model is loaded; start the server with -embed-model <path> to enable /v1/embeddings")
 		return
 	}
+	if !s.embedGate.enter() {
+		writeErr(w, http.StatusServiceUnavailable, "the embedding model is closed: the server is shutting down")
+		return
+	}
+	defer s.embedGate.exit()
 	var req embedReq
 	if !decodeJSON(w, r, &req) {
 		return
@@ -121,18 +132,12 @@ func (s *server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 			case na > 0 && (!okA || !okT):
 				writeErr(w, http.StatusBadRequest, fmt.Sprintf("model %q takes no audio input", s.embedID))
 				return
-			case ni > maxEmbedImages:
-				writeErr(w, http.StatusBadRequest, fmt.Sprintf("too many images: %d (max %d per request)", ni, maxEmbedImages))
-				return
-			case na > maxEmbedAudio:
-				writeErr(w, http.StatusBadRequest, fmt.Sprintf("too many audio clips: %d (max %d per request)", na, maxEmbedAudio))
-				return
 			}
 			mediaItems = items
 		}
 		inputs = make([]string, len(items))
 		for i, it := range items {
-			inputs[i] = it.text
+			inputs[i] = it.Text
 		}
 	}
 	if len(inputs) == 0 {
@@ -182,6 +187,9 @@ func (s *server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	// second, count-only tokenize pass (countEmbedTokens).
 	var vecs [][]float32
 	var promptTokens int
+	if tt, ok := s.embed.(truncatingTaskEmbedder); ok && hasTasks && req.Truncate {
+		te = truncatingTasks{te, tt} // text inputs are cut, in a mixed request too; an image or audio item is not
+	}
 	if mediaItems != nil {
 		ie, _ := s.embed.(imageEmbedder)
 		ae, _ := s.embed.(audioEmbedder)
@@ -200,12 +208,26 @@ func (s *server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		for _, c := range counts {
 			promptTokens += c
 		}
+	} else if bc, ok := s.embed.(embedBatchCounterContext); ok {
+		var counts []int
+		var err error
+		vecs, counts, err = bc.EncodeBatchCountedContext(r.Context(), inputs, isQueries, 0)
+		if err != nil {
+			if r.Context().Err() != nil {
+				return // the client is gone; nothing to write to
+			}
+			writeErr(w, embedErrStatus(err), "encode: "+err.Error())
+			return
+		}
+		for _, c := range counts {
+			promptTokens += c
+		}
 	} else if bc, ok := s.embed.(embedBatchCounter); ok {
 		var counts []int
 		var err error
 		vecs, counts, err = bc.EncodeBatchCounted(inputs, isQueries, 0)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "encode: "+err.Error())
+			writeErr(w, embedErrStatus(err), "encode: "+err.Error())
 			return
 		}
 		for _, c := range counts {
@@ -215,7 +237,7 @@ func (s *server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		var err error
 		vecs, err = s.embed.EncodeBatch(inputs, isQueries, 0)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "encode: "+err.Error())
+			writeErr(w, embedErrStatus(err), "encode: "+err.Error())
 			return
 		}
 		promptTokens = s.countEmbedTokens(inputs, isQuery)
@@ -331,7 +353,7 @@ func wantsBase64(format string) (bool, error) {
 func postprocess(v []float32, dims int) []float32 {
 	l2normalize(v)
 	if dims < len(v) {
-		v = append([]float32(nil), v[:dims]...)
+		v = slices.Clone(v[:dims])
 		l2normalize(v)
 	}
 	return v
@@ -378,6 +400,13 @@ type embedBatchCounter interface {
 	EncodeBatchCounted(texts []string, isQueries []bool, concurrency int) (vecs [][]float32, tokenCounts []int, err error)
 }
 
+// embedBatchCounterContext is embedBatchCounter under the request's context, for an embedder that serializes its calls
+// (the decoder-backed embedder runs one model): a request whose client is gone stops waiting for the embedder and stops
+// its forward instead of holding the embedder for every request behind it. The handler prefers it to embedBatchCounter.
+type embedBatchCounterContext interface {
+	EncodeBatchCountedContext(ctx context.Context, texts []string, isQueries []bool, concurrency int) (vecs [][]float32, tokenCounts []int, err error)
+}
+
 // countEmbedTokens sums the wrapped token counts the encoder actually sees
 // ([CLS]+prefix+text+[SEP], truncated to the model's max length), reusing the
 // encoder's own tokenizer + query/doc rule. Tokenize-only, no forward pass.
@@ -408,4 +437,55 @@ func (s *server) countEmbedTokens(inputs []string, isQuery bool) int {
 		}
 	}
 	return total
+}
+
+// embedErrStatus is an encode failure's status: 400 for an input with nothing to embed, 503 for an embedder already
+// closed, 500 otherwise.
+func embedErrStatus(err error) int {
+	switch {
+	case errors.Is(err, embedders.ErrEmptyInput):
+		return http.StatusBadRequest
+	case errors.Is(err, decoder.ErrClosed):
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusInternalServerError
+}
+
+// embedGate keeps an embedder's Close from racing the requests using it: a request holds it shared for its whole
+// encode, and close takes it exclusively, so Close waits for the requests in flight and the ones after it are refused.
+type embedGate struct {
+	mu     sync.RWMutex
+	closed bool
+}
+
+// enter admits a request, or reports false once the embedder is closed. A true return obliges the caller to exit.
+func (g *embedGate) enter() bool {
+	g.mu.RLock()
+	if g.closed {
+		g.mu.RUnlock()
+		return false
+	}
+	return true
+}
+
+func (g *embedGate) exit() { g.mu.RUnlock() }
+
+// close runs fn once no request is in flight and refuses every request after it.
+func (g *embedGate) close(fn func()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.closed {
+		g.closed = true
+		fn()
+	}
+}
+
+// truncatingTasks is a task embedder whose EncodeTasks cuts each input over its limit (a request with "truncate": true).
+type truncatingTasks struct {
+	taskEmbedder
+	tt truncatingTaskEmbedder
+}
+
+func (t truncatingTasks) EncodeTasks(texts []string, prompt string) ([][]float32, []int, error) {
+	return t.tt.EncodeTasksTruncated(texts, prompt)
 }

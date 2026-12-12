@@ -6,15 +6,17 @@
     "moe"
   ],
   "own": [
-    "decoder/forward_deepseek.go",
-    "decoder/arch_deepseek.go",
-    "decoder/mla_int8.go"
+    "internal/runtime/cpuengine/forward_deepseek.go",
+    "internal/runtime/families/arch_deepseek.go",
+    "decoder/mla_int8.go",
+    "internal/runtime/cpuengine/mla_int8.go",
+    "decoder/config/config_deepseek.go"
   ],
-  "deps_hash": "sha256:59b747a5b1d5f623c3bf78a7049495ca53243907c24d6d464b754d6ea95d22a9",
+  "deps_hash": "sha256:8e03b909d2bf89b3c2033a64b4dce682bba762bafe41f30586cf96996365c436",
   "status": "validated",
-  "validated_at": "d5c5a1d53",
-  "date": "2026-10-23",
-  "reference": "rides deepseek_v3's real-model oracle (HF bf16 Moonlight-16B-A3B; int8 resident) \u2014 same forward_deepseek.go, same deps_hash. Kimi's config-delta (64 heads, 384 experts top-8, sigmoid noaux_tc routing default) is covered by TestKimi_descriptor / TestKimi_routingDefault / TestKimi_textParity (tiny golden, cosine 1.000000)",
+  "validated_at": "e3abf6f5a",
+  "date": "2026-12-04",
+  "reference": "rides deepseek_v3's real-model oracle (refforward float64 Moonlight-16B-A3B; int8 resident) \u2014 same forward_deepseek.go, same deps_hash. Kimi's config-delta (64 heads, 384 experts top-8, sigmoid noaux_tc routing default) is covered by TestKimi_descriptor / TestKimi_routingDefault / TestKimi_textParity (tiny golden, cosine 1.000000)",
   "machine": "linux-62gb",
   "method": "shared-path (via deepseek_v3)",
   "metrics": null

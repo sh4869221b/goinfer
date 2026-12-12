@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
@@ -34,13 +35,13 @@ func TestInternLM3_textParity(t *testing.T) {
 
 	raw, err := os.ReadFile(golden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no golden — run scripts/pin_internlm3_tiny.py")
+		t.Skipf("no golden — run go generate -run refforward ./decoder/")
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(ckpt, "model.safetensors")); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no checkpoint at %s — run scripts/pin_internlm3_tiny.py", ckpt)
+		t.Skipf("no checkpoint at %s — restore the committed fixture (built by its pin script; refforward's docs/anchors.md names it)", ckpt)
 	}
 	var g struct {
 		PromptIDs       []int     `json:"prompt_ids"`
@@ -60,13 +61,13 @@ func TestInternLM3_textParity(t *testing.T) {
 	defer m.Close()
 
 	// The alias resolves onto llama's descriptor, and the dynamic scaling resolves to none.
-	if got := m.w.arch.Name; got != "llama" {
+	if got := m.w.Arch.Name; got != "llama" {
 		t.Errorf("arch = %q, want llama (internlm3 is an alias, not its own descriptor)", got)
 	}
-	if m.w.arch.ropeScaling != nil {
+	if m.w.Arch.RoPEScaling != nil {
 		t.Errorf("ropeScaling = %+v, want nil — dynamic NTK is identity within the trained "+
 			"window, so it must resolve to no scaling rather than to some approximation",
-			m.w.arch.ropeScaling)
+			m.w.Arch.RoPEScaling)
 	}
 
 	cache := m.NewCache(len(g.PromptIDs) + g.NNew)
@@ -87,7 +88,7 @@ func TestInternLM3_textParity(t *testing.T) {
 	}
 
 	// Greedy continuation: a rope difference shows as drift across positions, not in one logit.
-	cur := append([]int(nil), g.PromptIDs...)
+	cur := slices.Clone(g.PromptIDs)
 	for i := range g.NNew {
 		c2 := m.NewCache(len(cur) + 1)
 		var lg []float32

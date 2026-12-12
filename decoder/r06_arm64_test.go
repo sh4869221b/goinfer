@@ -32,7 +32,7 @@ func TestR06_speed(t *testing.T) {
 		t.Skip("set GOINFER_R06_TIMING=1 (a timed run under the timing lock)")
 	}
 	if os.Getenv("GOINFER_TIMING_LOCK") == "" {
-		t.Fatal("not under the timing lock: run through scripts/timing_lock.py run")
+		t.Fatal("not under the timing lock: run through go run ./cmd/repotool timing-lock run")
 	}
 	for _, mc := range []struct{ name, env, def string }{
 		{"0.5B", "GOINFER_CPU_MODEL_05B", "$HOME/models/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf"},
@@ -144,7 +144,7 @@ func r06Paging(t *testing.T) int64 {
 		if err != nil {
 			t.Fatalf("vmstat: %v", err)
 		}
-		for _, ln := range strings.Split(string(b), "\n") {
+		for ln := range strings.SplitSeq(string(b), "\n") {
 			if f := strings.Fields(ln); len(f) == 2 && f[0] == "pswpout" {
 				n, _ = strconv.ParseInt(f[1], 10, 64)
 				return n
@@ -157,7 +157,7 @@ func r06Paging(t *testing.T) int64 {
 		t.Fatalf("vm_stat: %v", err)
 	}
 	found := 0
-	for _, ln := range strings.Split(string(out), "\n") {
+	for ln := range strings.SplitSeq(string(out), "\n") {
 		k, v, ok := strings.Cut(ln, ":")
 		if !ok || (k != "Pageouts" && k != "Swapouts") {
 			continue

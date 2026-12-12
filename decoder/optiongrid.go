@@ -106,6 +106,7 @@ func ogMerge(ms ...map[ogPath]ogCell) map[ogPath]ogCell {
 var ogLoadOnly = map[string]string{
 	"noSelfTest":                   "the resident self-test's own fixture loads; read by the self-test at load",
 	"planResidency":                "FitQuery's open of a .giw and PlanResidentLoad's open, which build no resident and are closed before they run anything",
+	"seams":                        "test seams read while the weights are built and priced; a loaded model runs whatever was built",
 	"DirectLoad":                   "chooses the file Load opens (the source or its sidecar .giw); the paths run whatever was opened",
 	"LoRA":                         "merged into the base weights at load (\"merged into the base at load\"), so every path runs the merged weights; compute-time adapters are Session state, in the cache-state grid",
 	"AcceptSlowMoE":                "an acknowledgement checked when a paged-MoE load is planned; a no-op afterwards",
@@ -121,6 +122,10 @@ var ogLoadOnly = map[string]string{
 	"ResidentRecurrentStepDefault": "tells the backend at load that ResidentRecurrentStep is the caller's default, not a choice",
 	"ResidentGemma4StepDefault":    "tells the backend at load that ResidentGemma4Step is the caller's default, not a choice",
 	"EmbedInt4Default":             "resolved into EmbedInt4 at the top of Load (EmbedInt4For) and cleared, so no path reads it",
+	"NativeExpertsDefault":         "resolved into NativeExperts at the top of Load (NativeExpertsFor) and cleared, so no path reads it",
+	"FlashDecodeHD96Default":       "tells the backend at load that FlashDecodeHD96 is the caller's default, which CUDA and Metal apply only at a context of at most 4096",
+	"attnSoftcapOff":               "a test seam applied in withResidency at load: it zeroes the arch's attention softcap before the CPU program and the resident are built; the paths run whatever was built",
+	"MoECacheExpertsDefault":       "tells the Metal build at load that MoECacheExperts is the caller's default, so a routed MoE that does not fit resident takes the expert cache; the paths run whatever was built",
 }
 
 // ogGrid is the declaration for every Options field that reaches a path.
@@ -150,10 +155,20 @@ var ogGrid = map[string]map[ogPath]ogCell{
 		pathResidentDecode:  ogDeclinedAt("int8BufOn", "TestOptionPathMetal_embedInt4Declines"),
 		pathResidentPrefill: ogDeclinedAt("int8BufOn", "TestOptionPathMetal_embedInt4Declines"),
 	}, ogUntestedCell()),
+	"NativeExperts": ogFill(map[ogPath]ogCell{
+		pathCPUDecode:        ogTestedBy("TestNativeExperts_tinyInkling2"),
+		pathSessionLifecycle: ogNACell("a weight format; the session's cache does not depend on it"),
+		// WebGPU refuses it at load; Metal and CUDA hold the native blocks (an Inkling 2 visit is one token at a time
+		// on both, so prefill is the same per-token path).
+		pathResidentDecode: ogWithCUDA(ogTestedBy("TestInkling2_metalNativeExperts"),
+			ogValueCell{"true", ogTestedBy("TestInkling2_cudaNativeExperts")}),
+		pathResidentPrefill: ogWithCUDA(ogTestedBy("TestInkling2_metalNativeExperts"),
+			ogValueCell{"true", ogTestedBy("TestInkling2_cudaNativeExperts")}),
+	}, ogNACell("Inkling 2, the one family whose loader builds native experts, does not take this path (TestNativeExperts_tinyInkling2 asserts it)")),
 	"ActQuantGroup": ogFill(map[ogPath]ogCell{
 		pathCPUDecode: ogTestedBy("TestActQuantGroup_perModel"),
-		// Tested on CUDA, the one resident with per-group activation scales. Metal and WebGPU decline the load to the CPU
-		// (actGroupResidentDecline).
+		// Tested on CUDA and WebGPU, the residents with per-group activation scales (WebGPU's twin:
+		// TestActG32_phi3TinyResidentMatchesCPU). Metal declines the load to the CPU (actGroupResidentDecline).
 		pathResidentDecode:   ogTestedBy("TestActGroup_phi3ResidentMatchesCPU"),
 		pathResidentPrefill:  ogDeclinedAt("actGroupResidentDecline", "TestOptionPathMetal_actQuantGroupDeclines"),
 		pathCPUBatchDecode:   ogTestedBy("TestOptionPath_cpuBatchedDecode"),
@@ -206,6 +221,16 @@ var ogGrid = map[string]map[ogPath]ogCell{
 	),
 	// The CUDA expert cache's slots uploaded from pageable pages (docs/measurements/mem10-2026-11/README.md, "MEM10 opt-in: `--moe-experts-unpinned`"): the same bytes, so
 	// every resident path is bit-identical to the pinned load on the paths it touches.
+	// The CUDA expert cache's misses computed on the host CPU (docs/measurements/moe-cpu-misses-2026-12/README.md): a decode option.
+	"MoECPUMisses": ogMerge(
+		ogCPUNA("a CUDA expert-cache option (with MoECacheExperts); the CPU's expert paging is StreamWeights"),
+		map[ogPath]ogCell{
+			pathResidentDecode:   ogTestedBy("TestMoECPUMisses_tinyMatchesTheCard"),
+			pathResidentPrefill:  ogNACell("a batched prefill takes the expert-major path, on the card; the per-row loop it replaces runs decode's own steps"),
+			pathSpecVerify:       ogNACell("verify rows take the batched pass, on the card; a recurrent family's verify loops over decode steps, which are the decode cell"),
+			pathSessionLifecycle: ogNACell("a session's prefix, KV and snapshot hold no expert bytes; copies in flight are drained before the slots are freed"),
+		},
+	),
 	"MoEExpertsUnpinned": ogMerge(
 		ogCPUNA("a CUDA expert-cache option (with MoECacheExperts); the CPU's expert paging is StreamWeights"),
 		map[ogPath]ogCell{
@@ -223,6 +248,17 @@ var ogGrid = map[string]map[ogPath]ogCell{
 			pathResidentDecode:   ogTestedBy("TestGemma2Softcap_lanesCUDA"),
 			pathResidentPrefill:  ogNACell("the flash-decode lane serves decode and verify rows; a prompt's prefill keeps its kernels"),
 			pathSpecVerify:       ogTestedBy("TestGemma2Softcap_lanesCUDA"),
+			pathSessionLifecycle: ogNACell("it changes which kernel attends a decode row; a session's prefix, KV and snapshot are the same"),
+		},
+	),
+	// A head-dim-96 model on CUDA's flash-decode lane (docs/measurements/fa-hd96-phi3-2026-11-22/README.md): the option changes only the
+	// lane's eligibility, as FlashDecodeSoftcap does.
+	"FlashDecodeHD96": ogMerge(
+		ogCPUNA("a CUDA flash-decode lane option; the CPU has no flash-decode lane"),
+		map[ogPath]ogCell{
+			pathResidentDecode:   ogTestedBy("TestFlashDecodeHD96_laneCUDA"),
+			pathResidentPrefill:  ogNACell("the flash-decode lane serves decode and verify rows; a prompt's prefill keeps its kernels"),
+			pathSpecVerify:       ogTestedBy("TestFlashDecodeHD96_laneCUDA"),
 			pathSessionLifecycle: ogNACell("it changes which kernel attends a decode row; a session's prefix, KV and snapshot are the same"),
 		},
 	),
@@ -305,6 +341,24 @@ var ogGrid = map[string]map[ogPath]ogCell{
 			pathResidentDecode:   ogNACell("a snapshot is taken after the prefill, before the first decode step, and restored before the prefill; decode extends the slot's own rows"),
 			pathResidentPrefill:  ogTestedBy("TestKV7_optionKVHostBytes_resident"),
 			pathSpecVerify:       ogNACell("snapshots act as a request takes its slot and as its prefill ends, before any speculative step"),
+			pathSessionLifecycle: ogNACell("a session's own KV is the CPU path's; this is the resident slot's"),
+		},
+	),
+	"KVDiskBytes": ogMerge(
+		ogCPUNA("disk spillover holds evicted GPU resident snapshots; the CPU path keeps its own session LRU"),
+		map[ogPath]ogCell{
+			pathResidentDecode:   ogNACell("eviction to disk and promotion back happen between requests around prefill; decode extends the slot's own rows"),
+			pathResidentPrefill:  ogTestedBy("TestKV7_optionKVDiskBytes_resident"),
+			pathSpecVerify:       ogNACell("disk spillover acts during snapshot eviction and restore around prefill, before any speculative step"),
+			pathSessionLifecycle: ogNACell("a session's own KV is the CPU path's; this is the resident slot's"),
+		},
+	),
+	"KVDiskDir": ogMerge(
+		ogCPUNA("disk spillover holds evicted GPU resident snapshots; the CPU path keeps its own session LRU"),
+		map[ogPath]ogCell{
+			pathResidentDecode:   ogNACell("eviction to disk and promotion back happen between requests around prefill; decode extends the slot's own rows"),
+			pathResidentPrefill:  ogTestedBy("TestKV7_optionKVDiskBytes_resident"),
+			pathSpecVerify:       ogNACell("disk spillover acts during snapshot eviction and restore around prefill, before any speculative step"),
 			pathSessionLifecycle: ogNACell("a session's own KV is the CPU path's; this is the resident slot's"),
 		},
 	),

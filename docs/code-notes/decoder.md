@@ -600,7 +600,7 @@ packages that know how to ask (the same "register from init(), decoder stays cle
 RegisterBackend already uses, for the same reason). backend/metal/backend.go registers "metal" with
 70% of `hw.memsize` — NOT a live query, matching its OWN resident guard's existing budget
 exactly (darwin's UBC makes "available" memory unreliable, so the guard never asks for it —
-see backend/metal/backend.go's residentMemFraction comment); backend/cuda/backend.go registers "cuda" with
+see backend/metal/backend.go's metalStaticCeiling comment); backend/cuda/backend.go registers "cuda" with
 the CUDA driver's live MemInfo(). ok=false means "unknown" (no device, no driver, a query
 error) — Plan's own contract treats an unknown freeBytes as "cannot judge, proceed", so a
 probe should never fabricate a number to avoid returning ok=false.
@@ -832,7 +832,7 @@ picks which, the SAME hook qwen35's Gated-DeltaNet hybrid uses. Structurally a d
 recurrence like Gated DeltaNet, but with a PER-CHANNEL decay (one value per row of the state
 matrix) where Gated DeltaNet's is one scalar per head — verified against fla-org/
 flash-linear-attention's actual source, not the HF modeling file's opaque Triton-kernel
-call. Its layers are opKDA (decoder/program.go:Architecture.layerOps). nil for every other family.
+call. Its layers are opKDA (decoder/arch/program.go:Architecture.LayerOps). nil for every other family.
 ```
 
 ## llama4Params.chunkSize
@@ -1822,7 +1822,7 @@ config.json-only value (EOSIDs() is its only consumer anywhere in the tree), so
 overwriting it here is safe.
 resolveEOSIDs looks for generation_config.json via os.DirFS(eosDir) — a real DIRECTORY.
 For a .gguf load, dir is the FILE path, so os.DirFS(dir) can never open anything inside it
-(the fallback decoder/gguf.go:ggufEOS's own comment claims); generation_config.json for a
+(the fallback internal/runtime/ggufconfig/metadata.go:ggufEOS's own comment claims); generation_config.json for a
 GGUF conversion lives beside the file, in its parent directory, same as M-04 found.
 ```
 
@@ -4108,7 +4108,7 @@ Moved from `decoder/fitguard.go` (the comment above `fitMemFraction`) on 2026-10
 
 ```text
 fitMemFraction is the share of the fit check's base memory figure the WEIGHTS alone may occupy.
-Same figure and same provenance as backend/metal/backend.go's residentMemFraction: ONE measured failure
+Same figure and same provenance as backend/metal/backend.go's metalStaticCeiling: ONE measured failure
 (11.28 GB of 16 GB = 70.5% thrashed to swap exhaustion), so a threshold rather than a swept
 curve. The rest is not slack — KV, scratch, the tokenizer, and the operating system live there
 too. Originally fractioned against TOTAL physical RAM; fitCheckFor now fractions it against
@@ -4640,7 +4640,7 @@ shared `self.rotary_emb` and calls it once per forward with no per-layer distinc
 the real-checkpoint T3 gate's cosine 0.992789 as confirmation of a "24 of 32 layers at the
 wrong frequency" bug, and switching every layer to `full`'s YaRN table discarding `sliding`
 entirely. That reading was WRONG for transformers 5.15.0 (this repo's pinned version, the same
-one `pin_olmo3_tiny.py` uses): `Olmo3RotaryEmbedding.forward` takes an explicit `layer_type`
+one the olmo3_tiny pin script (refforward's docs/anchors.md) uses): `Olmo3RotaryEmbedding.forward` takes an explicit `layer_type`
 argument and returns a DIFFERENT (cos, sin) pair per call — confirmed by instantiating the real
 class and calling `rotary_emb(hidden, pos_ids, "full_attention")` vs `(..., "sliding_attention")`
 directly: sliding's cos/sin come back with `attention_scaling == 1.0` and no YaRN
@@ -5547,6 +5547,8 @@ floats at ctx[t0*qDim+qhead*hd] are contiguous, so the scratch `ch` and the scat
 
 ## attendGroupedLayer
 
+This code is now `kvAttend.groupedLayer` in `decoder/forwardn.go`; the heading keeps the earlier name, which comments link to.
+
 Moved from `decoder/forwardn.go` (the comment above `attendGroupedLayer`) on 2026-10-09.
 
 ```text
@@ -5601,6 +5603,8 @@ docs/measurements/r13-served-decode-2026-09-20.md.
 ```
 
 ## attendGroupedLayer.softmax
+
+This code is now `the softmax step of kvAttend.groupedLayer` in `decoder/forwardn.go`; the heading keeps the earlier name, which comments link to.
 
 Moved from `decoder/forwardn.go` (the comment above `attendGroupedLayer.softmax`) on 2026-10-09.
 
@@ -6681,6 +6685,8 @@ record captured[ci], or a capture against a sparse-MoE target (the since-removed
 
 ## attendBatchedHeads.attendOneHead
 
+This code is now `kvAttend.oneHead` in `decoder/forwardn.go`; the heading keeps the earlier name, which comments link to.
+
 Moved from `decoder/forwardn.go` (the comment the comment above `attendOneHead` in `attendBatchedHeads`) on 2026-10-09.
 
 ```text
@@ -6700,6 +6706,8 @@ ws.fused — never a shared one, since each gathers a different kv head's V.
 ```
 
 ## attendGroupedHeads
+
+This code is now `kvAttend.groupedHeads` in `decoder/forwardn.go`; the heading keeps the earlier name, which comments link to.
 
 Moved from `decoder/forwardn.go` (the comment above `attendGroupedHeads`) on 2026-10-09.
 
@@ -6735,6 +6743,8 @@ excludes prefill/batched M>1 (not wired yet).
 ```
 
 ## attendBatchedHeads.runHeadRange
+
+This code is now `kvAttend.runHeadRange` in `decoder/forwardn.go`; the heading keeps the earlier name, which comments link to.
 
 Moved from `decoder/forwardn.go` (the comment the comment above `runHeadRange` in `attendBatchedHeads`) on 2026-10-09.
 
@@ -11868,7 +11878,7 @@ production GenerateQwenVL path computes, for the same reason as PrefillLogitsQwe
 Moved from `decoder/fidelity_testhook.go` (a comment block rewritten to the rule; it carried tracker ids, dates or a provenance note) on 2026-10-09.
 
 ```text
-MRopeDeltaForTest exposes a KVCache's m-RoPE decode-position delta (rope.go's mropeDelta —
+MRopeDeltaForTest exposes a KVCache's m-RoPE decode-position delta (internal/runtime/rope's MRoPEDelta —
 scalar decode past the prefill rotates at seqPos+delta), set by prefillLogitsQwenVL. A
 cross-package resident-decode test needs this to compute the same ropePos GenerateQwenVL's
 production decode loop does (gap 0, docs/multimodal.md).
@@ -12355,27 +12365,6 @@ them a backend test would have to re-implement the template, and the non-thinkin
 particular has already cost this program one wrong measurement.
 ```
 
-## DeltaNetStepForTest
-
-Moved from `decoder/testhooks.go` (the comment above `DeltaNetStepForTest`) on 2026-10-09.
-
-```text
-DeltaNetStepForTest runs ONE Gated-DeltaNet decode step on the CPU reference and returns the
-layer output — the parity target for a backend's DeltaNet kernel (backend/webgpu/deltanet_test.go).
-
-Why a hook rather than a reimplementation in the backend's test: the CPU recurrence is already
-gated against HF (TestGatedDeltaNet_parity, against transformers'
-torch_recurrent_gated_delta_rule), so comparing a kernel to THIS makes the chain
-kernel ≡ CPU ≡ HF. A reference re-written inside the gpu package would be a second unvalidated
-implementation, which is the shape that let a hand-rolled forward drift for months
-(docs/parity-coverage-policy.md).
-
-The caller supplies the weights and the state; `st` is mutated in place across calls, so a
-multi-token drift test just calls this in a loop.
-A nil backend means the CPU one, which is unexported — the same accommodation
-DraftBlockCPUForTest makes, and necessary because matmul dereferences it unconditionally.
-```
-
 ## SetSSMStopLayerForTest
 
 Moved from `decoder/testhooks.go` (the comment above `SetSSMStopLayerForTest`) on 2026-10-09.
@@ -12808,7 +12797,7 @@ bash with `[ -e ]`. Two implementations of "is this asset present", free to disa
     loadInt4Model, none at all -- so one box ran different gates against different files.
 
 Now both sides read testdata/assets.json and apply the predicate it states. The two
-implementations (this file and scripts/asset_registry.py) are checked against each other by
+implementations (this file and `go run ./cmd/repotool asset-registry`) are checked against each other by
 TestAssetRegistry_agreesWithPreflight rather than assumed to match.
 ```
 
@@ -12918,12 +12907,12 @@ Gated DeltaNet but with a PER-CHANNEL decay (batch 1 F4's rehearsal, decoder/kda
 already proved this against fla-org/flash-linear-attention's actual reference,
 maxAbsDiff 2.98e-08).
 
-Regenerate (hand-assembled tiny checkpoint + golden, both reproducible — see
-scripts/pin_bailing_hybrid_tiny.py's own docstring for why the real BailingMoeV3ForCausalLM
-can't be instantiated on this Mac: its modeling file imports fla.ops.kda at module top level,
-which transitively imports Triton, unavailable on this platform):
+The hand-assembled tiny checkpoint is committed (refforward's docs/anchors.md names the
+bailing_hybrid_tiny pin script, whose docstring explains why the real BailingMoeV3ForCausalLM
+cannot be instantiated without Triton: its modeling file imports fla.ops.kda at module top level).
+Regenerate the golden with refforward:
 
-	~/.venv-nemotron3/bin/python scripts/pin_bailing_hybrid_tiny.py
+	GOWORK=off go generate -run refforward ./decoder/
 ```
 
 ## TestBlockSpecGenerate_commitsResIDsOnFullCompletion
@@ -13292,7 +13281,7 @@ WHAT IS BEING PRICED, and it is not the thing docs/qwen3_5_moe.md deferred. That
 "state checkpoints" for cross-call PREFIX REUSE — restore to an arbitrary earlier position,
 later, possibly across requests. Speculation needs something much weaker: snapshot immediately
 before a verify, restore on rejection, discard. One buffer, one round deep, lifetime of
-milliseconds. The two were bundled because they share a root cause (decoder/deltanet.go:deltaState: the
+milliseconds. The two were bundled because they share a root cause (internal/runtime/cpuengine/deltanet.go:DeltaState: the
 state is fixed-size and NOT position-truncatable), not because they are the same size of
 problem.
 
@@ -13542,7 +13531,8 @@ late — a structurally-correct-looking head sat at alpha~0.3 for weeks because 
 compared it to the reference at the tensor level.
 
 The fixture is the reference's own output, not a reimplementation of it:
-scripts/pin_dflash_trace.py runs z-lab/Qwen3-4B-DFlash-b16's shipped dflash.py
+scripts/pin_dflash_trace.py (since removed; refforward's docs/anchors.md names the commit that
+has it) runs z-lab/Qwen3-4B-DFlash-b16's shipped dflash.py
 (unmodified, MIT) and dumps the drafter's INPUTS (fused_context, block_in) alongside
 every layer output. So this test feeds the reference's inputs to our forward and
 compares layer by layer — a mismatch localizes to a layer instead of surfacing as
@@ -13615,7 +13605,8 @@ per-layer comparison below would diverge at layer 0 — the same code passes the
 fixture, so a DSpark failure here would localize the difference rather than hide it.
 
 Fixtures: testdata/dspark_qwen3_4b_golden.json + dspark_qwen3_4b_ref.safetensors, from
-scripts/pin_dspark_trace.py. Weights are an asset (GOINFER_DSPARK_F32) — T3-in-practice,
+scripts/pin_dspark_trace.py (since removed; refforward's docs/anchors.md names the commit that has
+it). Weights are an asset (GOINFER_DSPARK_F32) — T3-in-practice,
 not CI, exactly as the DFlash gate.
 ```
 
@@ -14478,7 +14469,7 @@ measured size, not a loosened bar to paper over a regression.
 Moved from `decoder/fixture_identity_test.go` (the comment above `requireFixtureIdentity`) on 2026-10-09.
 
 ```text
-The tiny parity checkpoints are gitignored and regenerated per machine by scripts/pin_*.py, but the
+The tiny parity checkpoints are gitignored and were regenerated per machine by scripts/pin_*.py (since removed), but the
 goldens recorded from them are committed — and the pin scripts do not reproduce the same random weights
 across torch/transformers versions. So a box whose checkpoint was re-pinned elsewhere compares the
 committed golden against DIFFERENT weights, and the parity test reports a meaningless cosine (−0.04 for
@@ -14770,7 +14761,7 @@ forward on actual released weights, text-only (the VL wrapper's vision path is n
 4B fits an f32 forward in RAM, so Options{} ⇒ quantNone and the gate is a TIGHT cosine vs the
 HF f32 golden (argmax + greedy continuation + cosine ≥ 0.9999). Verifies the gemma3 axis on
 real weights: sandwich (4-norm) placement + per-head QK-norm + sliding-window interleave +
-embed scale. Fixture: scripts/pin_gemma3_4b_text.py. This is the real-oracle emit gate that
+embed scale. Fixture: the go:generate lines in refforward_goldens_realckpt_test.go. This is the real-oracle emit gate that
 moves gemma3 pending → validated (batched-prefill coverage: gemma3 is canBatchN-batchable).
 ```
 
@@ -14958,7 +14949,7 @@ mirroring TestGemma4VL_textParity's shape: on a use_bidirectional_attention=
 confirmed this session that HF's own forward degrades block_sequence_ids to
 an all -1 tensor when there is no multimodal content, which makes
 blockwise_overlay unconditionally false, i.e. plain causal (see
-scripts/pin_gemma4_vl_bidir_tiny.py's docstring for the citation). This test
+the docstring of scripts/pin_gemma4_vl_bidir_tiny.py, since removed, for the citation). This test
 checks BOTH the unchanged sequential path (m.forward, via runLayersGemma4)
 AND the new batched path (runLayersGemma4FromEmbedN with imgLen=0) against
 the HF golden, and against each other — the regression check the plan
@@ -14998,8 +14989,8 @@ TestGenerateGemma4VL_eModelDecodesResident.
 Moved from `decoder/gemma4_vl_test.go` (the comment above `TestGemma4VL_textParity`) on 2026-10-09.
 
 ```text
-TestGemma4VL_textParity loads the tiny Gemma 4 VL checkpoint (scripts/
-pin_gemma4_vl_tiny.py) through goinfer's loader + forward and asserts the
+TestGemma4VL_textParity loads the tiny Gemma 4 VL checkpoint (golden: the go:generate
+lines in refforward_goldens_test.go) through goinfer's loader + forward and asserts the
 TEXT-ONLY path matches the HF golden. Same P0 invariant as Gemma 3's own
 TestGemma3VL_textParity: a VL checkpoint's text decoder (vision_tower/
 embed_vision ignored) loads and runs exactly like a plain gemma4.
@@ -15425,7 +15416,7 @@ what the callers' "no golden — run the pin script" skips test for.
 Moved from `decoder/gpt2_test.go` (the comment above `gpt2_test.regen`) on 2026-10-09.
 
 ```text
-Regenerate:  ~/.venv-vl/bin/python scripts/pin_gpt2_real.py
+Regenerate:  ~/.venv-vl/bin/python the gpt2_real pin script (refforward's docs/anchors.md)
 (that script writes both the committed golden and the gitignored full-logit dump the
 cosine reads; the previously-named pin_llama_forward.py no longer exists.)
 ```
@@ -15574,13 +15565,13 @@ Moved from `decoder/granite_real_test.go` (the comment above `TestGraniteReal_or
 
 ```text
 TestGraniteReal_oracle is the T3 row: the released bf16 safetensors loaded at int8 and
-matched against an HF bf16 forward of the SAME weights. The gate above runs on a
+matched against a refforward float64 forward of the SAME weights. The gate above runs on a
 DIFFERENT artifact (a llama.cpp Q8_0 convert), and until this golden existed it had no
 reference to compare against at all — which is why granitemoehybrid sat at `pending`
 while having a passing "real gate": coherent-generation is not a T3 method. The row is
-recorded here, on the weights HF actually ran.
+recorded here, on the weights the reference ran.
 
-Fixture: scripts/pin_granite_real.py.
+Fixture: the go:generate line in decoder/refforward_goldens_realckpt_test.go.
 ```
 
 ## TestGraniteResidentBridge
@@ -15817,7 +15808,7 @@ Moved from `decoder/gemma4_12btrace_test.go` (the comment above `TestGemma4_12B_
 ```text
 TestGemma4_12B_trace drives the 12B GGUF over the HF trace's prompt and dumps a
 last-position per-layer residual trace + the layer 4/5 q/k/v, for an offline
-cosine diff against the HF reference (scripts/diff_gemma4_12b.py). Debug aid for
+cosine diff against the HF reference (scripts/diff_gemma4_12b.py, since removed). Debug aid for
 the parked K=V forward — gated on G4_TRACE so it never runs in normal CI.
 ```
 
@@ -16334,7 +16325,8 @@ Moved from `decoder/laguna_real_test.go` (the comment above `TestLagunaReal_orac
 TestLagunaReal_oracle is the T3 numeric row: the released bf16 weights matched against an
 HF bf16 forward of the SAME weights, pinned offline via scripts/pin_sequential_oracle.py
 (accelerate disk offload — the reference and goinfer are never resident at the same instant,
-the same technique scripts/pin_qwen3next_real.py already proved on an 80B model). Until this
+the same technique scripts/pin_qwen3next_real.py already proved on an 80B model). Both scripts
+are removed; the golden now comes from a go:generate line in refforward_goldens_realckpt_test.go. Until this
 gate, TestLagunaReal_gate above was coherence-only BY DESIGN: it proves the loader reads the
 real checkpoint correctly (three real surprises found that way, see the file doc comment) but
 never compared a single logit against an independent reference.
@@ -16932,7 +16924,7 @@ Moved from `decoder/laguna_test.go` (the comment above `TestLaguna_textParity.re
 
 ```text
 Each fixture was generated against ITS OWN generation's modeling_laguna.py
-(see scripts/pin_laguna_tiny.py), and the references were verified to actually
+(refforward's docs/anchors.md names the pin script), and the references were verified to actually
 apply the per-layer-type RoPE — xs21's HF model carries rotary_emb with
 inv_freq len 4 + YaRN mscale 1.3466 and swa_rotary_emb with len 8 + scaling
 1.0, exactly the widths and scalings the adapter derives. Without that check a
@@ -17258,7 +17250,7 @@ Moved from `decoder/olmo_hybrid_test.go` (the comment above `olmo_hybrid_test.go
 VERIFIED AGAINST A REAL Olmo-Hybrid-7B CHECKPOINT (HTTP Range on its safetensors header), not
 just modeling_olmo_hybrid.py's source — the source alone, and even a local save_pretrained
 round-trip through this transformers version's own conversion_mapping.py, both produced tensor
-names/splits that do NOT match the real release; see scripts/pin_olmo_hybrid_tiny.py's own
+names/splits that do NOT match the real release; see the olmo_hybrid_tiny pin script's own
 docstring for the full account.
 ```
 
@@ -17906,8 +17898,10 @@ committed its config but not that file, so on a fresh checkout the one fixture t
 committed now). A gate whose key subtest can vanish into a skip is not a gate.
 
 Both the public path and the sequential path are compared with HF, so a mutation of either final-norm site fails. Regenerate the golden with
-scripts/pin_prompt_hidden_all.py.
+the go:generate lines in refforward_goldens_test.go.
 ```
+
+Since 2026-12-05 the goldens are refforward's (`decoder/refforward_goldens_test.go`) and that script is gone.
 
 ## TestPromptHiddenAll_batchedMatchesSequential.bar
 
@@ -18012,8 +18006,8 @@ THE ORACLE SHAPE DIFFERS FROM EVERY OTHER FAMILY IN THIS BATCH. The existing tin
 no real processor in the loop. This gate instead runs the real AutoImageProcessor on a real
 image (testdata/qwen25vl_preprocess_image.png — pre-sized so smart_resize is a no-op,
 isolating decoder-on-real-weights from resize/bicubic parity, which
-pin_qwen25vl_preprocess.py already pins separately) through the real vision encoder and the
-real text decoder. Fixture: scripts/pin_qwen25vl_real.py.
+pin_qwen25vl_preprocess.py, since removed, pinned separately) through the real vision encoder and the
+real text decoder. Fixture: the go:generate lines in refforward_goldens_realckpt_test.go.
 
 SCOPED TO THE PREFILL FORWARD ONLY — NOT GREEDY CONTINUATION. Every other real-checkpoint
 gate in this session's finishing pass checks a multi-step greedy continuation using
@@ -18327,6 +18321,8 @@ Moved from `decoder/qwen3_5_realckpt_test.go` (the comment above `TestQwen38Real
 TestQwen38Real_oracle is the T3 numeric row: the released bf16 weights matched against an
 HF bf16 forward of the SAME weights, pinned offline via scripts/pin_sequential_oracle.py
 (accelerate disk offload, the same technique pin_qwen3next_real.py proved on an 80B model).
+Both scripts are removed; the golden now comes from a go:generate line in
+refforward_goldens_realckpt_test.go.
 Until this gate, TestQwen38Real_gate above was coherence-only — this doc's own manifest text
 said plainly that no bf16 reference forward had ever been run. The released checkpoint is a
 vision-language wrapper (Qwen3_5ForConditionalGeneration) even though only the text path is
@@ -18365,9 +18361,9 @@ missing since 2026-08-17, when it was blocked as "no full reference forward of a
 model fits 62GB".
 
 THAT BLOCKER WAS ABOUT CO-RESIDENCY, AND CO-RESIDENCY IS NOT REQUIRED. The reference and
-goinfer never have to be alive at the same instant: scripts/pin_qwen3next_real.py writes the
+goinfer never have to be alive at the same instant: scripts/pin_qwen3next_real.py wrote the
 bf16 logits to a JSON golden through accelerate's disk offload, and this test reads that file
-back in a separate process. Pinning offline is how every tiny golden in this repo is already
+back in a separate process. (The golden is committed; its generator was removed.) Pinning offline is how every tiny golden in this repo is already
 made; the earlier slice route generalised the SLICE when what needed generalising was the
 PINNING.
 
@@ -18824,11 +18820,36 @@ signature is ~7x at the usual ~1.4 ms denominator (about 10 ms for the filtered 
 there, but a regression read against a denominator at its fast extreme (~0.9 ms) would still pass the ratio.
 That residual blind spot is the cost of a ratio gate over a parallel baseline; a gate on the filtered arm
 against a SERIAL baseline would remove it and is not built.
+
+REBUILT SERIAL 2026-12-01, 6.5x -> 3.5x. The blind spot was the gate's failure too: on a 16-core CI
+runner the parallel denominator reached 0.66 ms, below every logged reading, and the gate failed at 6.59x
+with the filtered arm at 4.35 ms, FASTER than every logged run. It also failed at 6.65x, 6.68x and 7.44x the
+same day on pushes that never touched the sampler. Both arms now run at GOMAXPROCS 1 (forEachChunk runs
+inline there, no goroutines), interleaved over three rounds, best round kept. Measured on that runner, five
+interleaved rounds:
+
+  serial (GOMAXPROCS 1)   152k: base 1.80 ms, top_p 2.40 ms -> 1.33-1.35x; full sort 44 ms -> 24.3-24.5x
+                          262k: base 3.10 ms, top_p 5.46 ms -> 1.75-1.76x; full sort 81 ms -> 25.9-26.3x
+  parallel (GOMAXPROCS 16) 262k: base 0.49-0.50 ms, top_p 8.5-10.6 ms -> 17.3-21.6x; full sort -> 162-165x
+
+The healthy serial ratios move in the second decimal (the full sort's in the first); the parallel ratio
+moved 25% in one sitting and has no fixed meaning across machines. 3.5x is twice the highest healthy serial
+reading and seven times under the full sort. The serial ratio is unmeasured on arm64: the ~20% it ran
+hotter was the old parallel ratio's, so the margin there is an allowance, not a reading. The gate also no
+longer sees the parallel path: a filtered arm that lost its parallelism, or gained dispatch overhead, can
+pass it. The parallel row above already shows one such cost: at 16 procs, top_p took 8.5-10.6 ms against
+5.46 ms serial at 262k. The full-vocab sort
+(refTopFilter, the regression the gate exists for) is now a third arm checked on every run: if it ever
+reads at or under the bar, the gate fails, so the bar cannot drift to where it no longer sees the
+regression. The parallel arms' ratios above are why no bar on them can be both quiet and meaningful.
 ```
 
 ## benchSample
 
 Moved from `decoder/sampler_selection_test.go` (the comment above the function) on 2026-10-09.
+
+Since 2026-12-01 benchSample and benchLegacyTempOnly are gone: serialGateArms times the gate's arms
+interleaved and keeps each arm's best round, for the reason below.
 
 ```text
 benchSample times one sampling configuration, taking the BEST of three runs rather than one.
@@ -18983,7 +19004,7 @@ llama-tiny (2026-09-02): the plain `llama` arch had NO fixture anywhere in the t
 goldens — so the census round-tripped 21 families without ever touching the most common
 architecture in the ecosystem, and a required parity gate's family at that. The only
 llama checkpoints here are the box's gitignored llama3.2-1b / tinyllama-awq /
-tinyllama-gptq, none of them tiny. scripts/pin_llama_tiny.py, 720 KB, tracked.
+tinyllama-gptq, none of them tiny. the llama_tiny pin script (refforward's docs/anchors.md), 720 KB, tracked.
 ```
 
 ## censusList.glmocr
@@ -19134,7 +19155,7 @@ LoadSerializedWeights, which would additionally require a resolvable arch.
 Moved from `decoder/session_fastattn_test.go` (the comment above the test) on 2026-10-09.
 
 ```text
-TestSessionFastAttnDivergence — THE TEST decoder/forwardn.go:cpuFastAttention HAS BEEN CITING ALL ALONG.
+TestSessionFastAttnDivergence — THE TEST internal/runtime/cpuengine/forwardn.go:CPUFastAttention HAS BEEN CITING ALL ALONG.
 
 It did not exist anywhere in the tree. The doc comment above cpuFastAttention says
 "TestSessionFastAttnDivergence pins the new behaviour", which is the exact "a doc comment
@@ -19222,7 +19243,7 @@ Real-model gates for Spark-X2.5-1.7B (model_type "spark2_5", Spark2_5ForCausalLM
 the T3 promotion of the spark2_5 family from Gate 1's
 tiny-random synthetic fixture to a released checkpoint. 1.7B is the smaller of the two
 released sizes (task doc's own "start with the 1.7B... then the 4B"). Fixture:
-scripts/pin_spark2_5_real.py.
+the go:generate lines in refforward_goldens_realckpt_test.go.
 
 TestSpark25Real_gate and TestSpark25Real_fitGuardLongContext need OPPOSITE fit-guard states and
 must be run as SEPARATE invocations, not together: this machine's real headroom (~8 GB) is

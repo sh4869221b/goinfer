@@ -1,6 +1,8 @@
 package program
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -33,6 +35,8 @@ func TestSupport_eachParameterCheckDeclines(t *testing.T) {
 			"widened write gate (NegEigval)"},
 		{"DeltaNet's own output-norm epsilon", Op{Kind: OpDeltaNet, Delta: DeltaNetOpParams{Eps: 1e-6, ONormEps: 1e-5}},
 			Op{Kind: OpDeltaNet, Delta: DeltaNetOpParams{Eps: 1e-6, ONormEps: 1e-6}}, "own output-norm epsilon"},
+		{"a router scoring a group by its best expert", Op{Kind: OpFFN, FFN: FFNParams{Form: FfnMoE, Act: ActSiLU, MoE: MoEConfig{NGroup: 8, TopkGroup: 3, GroupMaxScore: true}}},
+			Op{Kind: OpFFN, FFN: FFNParams{Form: FfnMoE, Act: ActSiLU, MoE: MoEConfig{NGroup: 8, TopkGroup: 3}}}, "scores an expert group by its best expert"},
 		{"gated attention's QK-norm form", Op{Kind: OpGatedAttn, Gated: GatedAttnParams{QKNorm: QKNormParams{Form: QKL2}, Rope: RopeParams{Kernel: RopeAtKernel}}},
 			Op{Kind: OpGatedAttn, Gated: GatedAttnParams{QKNorm: QKNormParams{Form: QKRMS}, Rope: RopeParams{Kernel: RopeAtKernel}}}, "parameter-free L2 QK-norm"},
 	} {
@@ -64,11 +68,13 @@ func TestSupport_metalClaimsOlmoHybridsDeltaNet(t *testing.T) {
 	}
 }
 
-// metalWithoutDeltaParams is Metal's table without its two DeltaNet parameters, so the parameter checks still have a table that
-// does not claim them.
+// metalWithoutDeltaParams is Metal's table without its DeltaNet parameters and gated ActGelu, so the parameter checks still have
+// a table that does not claim them.
 func metalWithoutDeltaParams() *Support {
 	c := *Metal
-	c.DeltaNegEigval, c.DeltaONormEps = false, false
+	c.DeltaNegEigval, c.DeltaONormEps, c.ResidualScale = false, false, false
+	c.FFN = maps.Clone(Metal.FFN)
+	c.FFN[FfnGated] = []ActKind{ActSiLU, ActGeluTanh}
 	return &c
 }
 
@@ -153,7 +159,7 @@ func TestSupport_metalStepDeclinesEachPlacement(t *testing.T) {
 	attn := []Op{{Kind: OpNorm, Norm: NormParams{Slot: SlotPreAttn, Form: NormRMS}}, {Kind: OpProjQKV}, {Kind: OpAttention}, {Kind: OpProjO},
 		{Kind: OpResidual}}
 	with := func(i int, o Op) *Program {
-		ops := append([]Op(nil), attn...)
+		ops := slices.Clone(attn)
 		ops[i] = o
 		return layer(ops...)
 	}
@@ -163,7 +169,7 @@ func TestSupport_metalStepDeclinesEachPlacement(t *testing.T) {
 		want   string
 		byKind bool // a kind or form the step lacks, which decode's table may lack too
 	}{
-		{"a sandwich norm", layer(append(append([]Op(nil), attn[:4]...), Op{Kind: OpNorm, Norm: NormParams{Slot: SlotPostAttn, Form: NormRMS}}, attn[4])...),
+		{"a sandwich norm", layer(append(slices.Clone(attn[:4]), Op{Kind: OpNorm, Norm: NormParams{Slot: SlotPostAttn, Form: NormRMS}}, attn[4])...),
 			"a norm on a sublayer's output", false},
 		{"post-only placement", with(0, Op{Kind: OpNorm, Norm: NormParams{Slot: SlotPreAttn, Form: NormCopy}}), "post-only placement", false},
 		{"a parallel block's residual", with(4, Op{Kind: OpResidual, Res: ResidualParams{Two: true}}), "residual of two outputs", false},
@@ -199,5 +205,35 @@ func TestSupport_metalStepDeclinesEachPlacement(t *testing.T) {
 		{Kind: OpNorm, Norm: NormParams{Slot: SlotPreAttn, Form: NormLayer}}, attn[1], attn[2], attn[3], attn[4]}}}
 	if g := MetalStep.Gaps(ln); len(g) != 1 {
 		t.Errorf("a LayerNorm model: the step's gaps %q, want LayerNorm named once", g)
+	}
+}
+
+func TestWithNonGatedReLU2_nilFFN(t *testing.T) {
+	base := &Support{Backend: "test"}
+	got := withNonGatedReLU2(base)
+	if !slices.Equal(got.FFN[FfnNonGated], []ActKind{ActReLU2}) {
+		t.Fatalf("got FFN[%v] = %v, want [%v]", FfnNonGated, got.FFN[FfnNonGated], ActReLU2)
+	}
+	if base.FFN != nil {
+		t.Errorf("withNonGatedReLU2 mutated caller's FFN map")
+	}
+}
+
+// No resident table implements DeepSeek-V2's group score (a group's best expert), so each refuses it and admission keeps such a
+// model on the CPU path, whose router does. A group count of 1 is no grouping at all and is admitted.
+func TestSupport_noTableImplementsGroupMaxScore(t *testing.T) {
+	moe := func(nGroup int) *Program {
+		return layer(Op{Kind: OpFFN, FFN: FFNParams{Form: FfnMoE, Act: ActSiLU, MoE: MoEConfig{NGroup: nGroup, TopkGroup: 1, GroupMaxScore: true}}})
+	}
+	for _, s := range []*Support{Metal, MetalStep, MetalStepMoE, MetalStepRecurrentMoE, CUDA, CUDAStep} {
+		if _, ok := s.FFN[FfnMoE]; !ok {
+			continue // no MoE block: refused for that before its router
+		}
+		if err := s.Check(moe(8)); err == nil || !strings.Contains(err.Error(), "best expert") {
+			t.Errorf("%s: a group-max router checked as %v, want the best-expert gap", s.Backend, err)
+		}
+		if err := s.Check(moe(1)); err != nil && strings.Contains(err.Error(), "best expert") {
+			t.Errorf("%s: one group refused: %v", s.Backend, err)
+		}
 	}
 }

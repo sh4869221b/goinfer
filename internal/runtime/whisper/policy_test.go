@@ -1,6 +1,7 @@
 package whisper
 
 import (
+	"context"
 	"encoding/json"
 	"maps"
 	"os"
@@ -10,7 +11,7 @@ import (
 )
 
 // G-S14h1: the decode policy (conditioning on earlier text, the thresholds, silence skipping) against transformers' generate on the tiny random-weight Whisper
-// (testdata/whisper-tiny-ts; scripts/pin_whisper_policy_tiny.py), temperature=(0.0,) so no sampled attempt is reachable.
+// (testdata/whisper-tiny-ts; its generator, scripts/pin_whisper_policy_tiny.py, was removed; see git history), temperature=(0.0,) so no sampled attempt is reachable.
 
 type polGolden struct {
 	Cases map[string]struct {
@@ -26,14 +27,15 @@ type polGolden struct {
 	}
 }
 
-func f64(v float64) *float64 { return &v }
+//go:fix inline
+func f64(v float64) *float64 { return new(v) }
 
 var polConfigs = map[string]TranscribeOptions{
 	"cond":  {ConditionOnPrev: true},
-	"thr":   {LogprobThreshold: f64(-0.5), CompressionRatioThreshold: f64(1.2)},
-	"skip":  {LogprobThreshold: f64(-0.5), NoSpeechThreshold: f64(1e-4)},
-	"skip2": {LogprobThreshold: f64(-0.5), NoSpeechThreshold: f64(1e-5)},
-	"all":   {ConditionOnPrev: true, LogprobThreshold: f64(-0.5), CompressionRatioThreshold: f64(1.2), NoSpeechThreshold: f64(1e-4)},
+	"thr":   {LogprobThreshold: new(-0.5), CompressionRatioThreshold: new(1.2)},
+	"skip":  {LogprobThreshold: new(-0.5), NoSpeechThreshold: new(1e-4)},
+	"skip2": {LogprobThreshold: new(-0.5), NoSpeechThreshold: new(1e-5)},
+	"all":   {ConditionOnPrev: true, LogprobThreshold: new(-0.5), CompressionRatioThreshold: new(1.2), NoSpeechThreshold: new(1e-4)},
 }
 
 func loadPolicy(t *testing.T) polGolden {
@@ -137,14 +139,14 @@ func TestPolicy_avgLogprobCountsTheStopToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	free, err := tr.Dec.generate(enc, gen, prompt, true, 0, nil, -1)
+	free, err := tr.Dec.generate(context.Background(), enc, gen, prompt, true, 0, nil, -1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	gen.EOS = free.ids[1] // the second token the model writes becomes the stop token: the run ends there
 	for _, defect := range []int{condNone, polAvgNoStop} {
 		tr.Dec.condDefect = defect
-		a, err := tr.Dec.generate(enc, gen, prompt, true, 0, nil, -1)
+		a, err := tr.Dec.generate(context.Background(), enc, gen, prompt, true, 0, nil, -1)
 		if err != nil {
 			t.Fatal(err)
 		}

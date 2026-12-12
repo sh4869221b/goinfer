@@ -24,7 +24,7 @@ func kso1cLoad1() float64 {
 // kso1cMemAvailGB is /proc/meminfo's MemAvailable in GB.
 func kso1cMemAvailGB() float64 {
 	b, _ := os.ReadFile("/proc/meminfo")
-	for _, l := range strings.Split(string(b), "\n") {
+	for l := range strings.SplitSeq(string(b), "\n") {
 		if f := strings.Fields(l); len(f) >= 2 && f[0] == "MemAvailable:" {
 			kb, _ := strconv.ParseFloat(f[1], 64)
 			return kb / (1 << 20)
@@ -185,7 +185,7 @@ func kso1cSpeed(t *testing.T, path, label string) (float64, int) {
 // on Qwen2.5-Coder-1.5B q4_k_m. SHIP iff Phi-3 is faster on at least 9 of 10 pairs and the 1.5B's median native/int8 is <= 1.00;
 // PARK if Phi-3 is faster on 6-8; KILL if on 5 or fewer, or if the 1.5B's median is above 1.00. A timed run: hold the timing lock.
 //
-//	GOINFER_KSO1C_TIMING=1 python3 scripts/timing_lock.py run --label o1c-g7 -- go test -count=1 -timeout 30m -tags 'cuda goinfer_testhooks' -run '^TestKSO1C_speed$' -v ./cuda/
+//	GOINFER_KSO1C_TIMING=1 go run ./cmd/repotool timing-lock run --label o1c-g7 -- go test -count=1 -timeout 30m -tags 'cuda goinfer_testhooks' -run '^TestKSO1C_speed$' -v ./cuda/
 func TestKSO1C_speed(t *testing.T) {
 	if os.Getenv("GOINFER_KSO1C_TIMING") == "" {
 		t.Skip("set GOINFER_KSO1C_TIMING=1 (a timed run under the timing lock)")

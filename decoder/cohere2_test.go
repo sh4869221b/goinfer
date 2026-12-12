@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
@@ -15,17 +16,17 @@ import (
 // (docs/task-model-family-cohere.md). It drives goinfer's whole cohere2 forward —
 // Load of the tiny safetensors checkpoint (generic loader, cohereTensorSchema) into
 // the NormParallel + interleaved-sliding-window + per-layer-NoPE path — against the
-// HF Cohere2ForCausalLM oracle in scripts/pin_cohere2_tiny.py. f32, so it's a TIGHT
+// HF Cohere2ForCausalLM oracle in the cohere2_tiny pin script (refforward's docs/anchors.md). f32, so it's a TIGHT
 // gate: last-token argmax exact, full-vocab cosine, greedy continuation identical.
 //
 // Beyond cohere1's primitives it pins: the sliding-window layers (prompt > window),
 // and NoPE on the global layer (only sliding layers carry RoPE).
 //
-// Regenerate:  python3 scripts/pin_cohere2_tiny.py
+// Regenerate the golden: GOWORK=off go generate -run refforward ./decoder/
 func TestCohere2_forwardParity(t *testing.T) {
 	raw, err := os.ReadFile("../testdata/cohere2_tiny_golden.json")
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skip("no golden — run scripts/pin_cohere2_tiny.py")
+		t.Skip("no golden — run go generate -run refforward ./decoder/")
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -42,14 +43,14 @@ func TestCohere2_forwardParity(t *testing.T) {
 	}
 	const ckpt = "../testdata/cohere2-tiny"
 	if _, err := os.Stat(ckpt); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no tiny checkpoint (%s) — run scripts/pin_cohere2_tiny.py", ckpt)
+		t.Skipf("no tiny checkpoint (%s) — restore the committed fixture (built by its pin script; refforward's docs/anchors.md names it)", ckpt)
 	}
 	m, err := Load(ckpt, Options{Quant: "f32"})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 	defer m.Close()
-	a := m.w.arch
+	a := m.w.Arch
 	if a.Name != "cohere2" {
 		t.Fatalf("arch = %q, want cohere2", a.Name)
 	}
@@ -57,11 +58,11 @@ func TestCohere2_forwardParity(t *testing.T) {
 	// 3 global+NoPE. A misclassification silently corrupts logits, so assert it.
 	for l := 0; l < a.NumLayers; l++ {
 		wantGlobal := (l+1)%4 == 0
-		if a.isGlobalLayer(l) != wantGlobal {
-			t.Errorf("layer %d isGlobal=%v, want %v", l, a.isGlobalLayer(l), wantGlobal)
+		if a.IsGlobalLayer(l) != wantGlobal {
+			t.Errorf("layer %d isGlobal=%v, want %v", l, a.IsGlobalLayer(l), wantGlobal)
 		}
-		if a.isNoPELayer(l) != wantGlobal { // global == NoPE in cohere2
-			t.Errorf("layer %d isNoPE=%v, want %v", l, a.isNoPELayer(l), wantGlobal)
+		if a.IsNoPELayer(l) != wantGlobal { // global == NoPE in cohere2
+			t.Errorf("layer %d isNoPE=%v, want %v", l, a.IsNoPELayer(l), wantGlobal)
 		}
 	}
 
@@ -104,7 +105,7 @@ func TestCohere2_forwardParity(t *testing.T) {
 		t.Errorf("maxAbs %.3e > 5e-2", maxAbs)
 	}
 
-	cur := append([]int(nil), g.PromptIDs...)
+	cur := slices.Clone(g.PromptIDs)
 	cont := make([]int, 0, g.NNew)
 	for range g.NNew {
 		c2 := m.NewCache(len(cur))

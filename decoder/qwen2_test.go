@@ -18,7 +18,7 @@ import (
 // match the HF float32 oracle. Also an end-to-end check that the Go byte-level
 // tokenizer reproduces the HF ids (Qwen2 prepends no BOS).
 //
-// Regenerate:  .venv/bin/python scripts/pin_llama_forward.py testdata/qwen2.5-0.5b qwen2
+// The golden's generator, scripts/pin_llama_forward.py, was removed (git history).
 const (
 	qwen2ModelDir        = "../testdata/qwen2.5-0.5b"
 	qwen2ForwardGolden   = "../testdata/qwen2_forward_golden.json"
@@ -31,7 +31,7 @@ func TestQwen2_forwardParity(t *testing.T) {
 	}
 	raw, err := os.ReadFile(qwen2ForwardGolden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no Qwen2 golden at %s — regenerate with scripts/pin_llama_forward.py", qwen2ForwardGolden)
+		t.Skipf("no Qwen2 golden at %s — its generator was removed (see git history)", qwen2ForwardGolden)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -61,13 +61,13 @@ func TestQwen2_forwardParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if m.w.arch.Name != "qwen2" {
-		t.Fatalf("resolved arch %q, want qwen2", m.w.arch.Name)
+	if m.w.Arch.Name != "qwen2" {
+		t.Fatalf("resolved arch %q, want qwen2", m.w.Arch.Name)
 	}
-	if !m.w.arch.QKVBias {
+	if !m.w.Arch.QKVBias {
 		t.Errorf("expected QKVBias=true for Qwen2")
 	}
-	if m.w.arch.QKNorm {
+	if m.w.Arch.QKNorm {
 		t.Errorf("Qwen2 must not use QK-norm (that's Qwen3)")
 	}
 	// Sanity: the biases actually loaded.

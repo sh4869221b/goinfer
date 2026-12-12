@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"sort"
+	"slices"
 	"testing"
 	"time"
 
@@ -28,7 +28,7 @@ import (
 //     (ForwardNoLogits, then Forward on the last row), interleaved, 5 pairs after a warm-up pair. Ship: every pair's
 //     ratio above 1 and the median at least 1.02; park: a median of 1.00 to 1.02; off: below 1.00.
 //
-//     GOINFER_HEAVY_TESTS=1 python3 scripts/timing_lock.py run --label op6-tier1 -- \
+//     GOINFER_HEAVY_TESTS=1 go run ./cmd/repotool timing-lock run --label op6-tier1 -- \
 //     go test -count=1 -timeout 10m -run '^TestQ4KStep_phi3Tier1$' -v ./metal/
 func TestQ4KStep_phi3Tier1(t *testing.T) {
 	testgate.RequireHeavy(t)
@@ -123,7 +123,7 @@ func TestQ4KStep_phi3Tier1(t *testing.T) {
 		fmt.Fprintf(os.Stderr, "[op6-tier1] pair %d: step %.1f ms (%.0f tok/s), sequential %.1f ms (%.0f tok/s), ratio %.3f\n",
 			p+1, ts.Seconds()*1e3, float64(len(e))/ts.Seconds(), tq.Seconds()*1e3, float64(len(e))/tq.Seconds(), ratio)
 	}
-	sort.Float64s(ratios)
+	slices.Sort(ratios)
 	med := ratios[len(ratios)/2]
 	verdict := "OFF"
 	switch {

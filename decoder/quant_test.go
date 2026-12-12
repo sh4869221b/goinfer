@@ -19,7 +19,7 @@ import (
 func TestQuantInt8_accuracy(t *testing.T) {
 	raw, err := os.ReadFile(gemmaForwardGoldenPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no forward golden at %s — regenerate with scripts/pin_gemma_forward.py", gemmaForwardGoldenPath)
+		t.Skipf("no forward golden at %s — regenerate with the gemma_forward pin script (refforward's docs/anchors.md)", gemmaForwardGoldenPath)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -43,7 +43,7 @@ func TestQuantInt8_accuracy(t *testing.T) {
 
 	// Retained weight footprint: int8 codes + f32 scales vs the f32 originals.
 	var q8Bytes, f32Bytes int
-	for _, wm := range m.w.matmulWeights() {
+	for _, wm := range m.w.MatmulWeights() {
 		n := wm.Rows() * wm.Cols()
 		q8Bytes += n + 4*wm.Rows() // int8 codes + per-row f32 scale
 		f32Bytes += 4 * n
@@ -89,7 +89,7 @@ func TestQuantInt8_accuracy(t *testing.T) {
 func TestQuantInt4_accuracy(t *testing.T) {
 	raw, err := os.ReadFile(gemmaForwardGoldenPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no forward golden at %s — regenerate with scripts/pin_gemma_forward.py", gemmaForwardGoldenPath)
+		t.Skipf("no forward golden at %s — regenerate with the gemma_forward pin script (refforward's docs/anchors.md)", gemmaForwardGoldenPath)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -123,7 +123,7 @@ func TestQuantInt4_accuracy(t *testing.T) {
 	// dwarfs the int4 projections; on a normal model the projections dominate
 	// and the ratio approaches int4's ~6.4×.
 	var qBytes, f32Bytes int
-	for _, wm := range m.w.matmulWeights() {
+	for _, wm := range m.w.MatmulWeights() {
 		f32Bytes += 4 * wm.Rows() * wm.Cols()
 		switch {
 		case wm.Kind() == "int4":
@@ -168,7 +168,7 @@ func TestQuantInt4_accuracy(t *testing.T) {
 func TestQuantInt8I8_accuracy(t *testing.T) {
 	raw, err := os.ReadFile(gemmaForwardGoldenPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no forward golden at %s — regenerate with scripts/pin_gemma_forward.py", gemmaForwardGoldenPath)
+		t.Skipf("no forward golden at %s — regenerate with the gemma_forward pin script (refforward's docs/anchors.md)", gemmaForwardGoldenPath)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)

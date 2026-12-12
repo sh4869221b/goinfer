@@ -5,13 +5,13 @@ package kernels
 import (
 	"fmt"
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 // TestGEMVNSweep times the GEMV at ONE N per process (GOINFER_GEMV_SWEEP_N), so each reading
@@ -45,8 +45,8 @@ func TestGEMVNSweep(t *testing.T) {
 	act := randMat(K, 2)
 	aq, aScales := linalg.QuantizeRowsInt8(act, 1, K)
 	median := func(xs []float64) float64 {
-		s := append([]float64(nil), xs...)
-		sort.Float64s(s)
+		s := slices.Clone(xs)
+		slices.Sort(s)
 		return s[len(s)/2]
 	}
 	for _, n := range ns {

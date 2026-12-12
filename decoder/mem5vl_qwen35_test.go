@@ -3,6 +3,7 @@ package decoder
 import (
 	"context"
 	"fmt"
+	"github.com/townsendmerino/goinfer/internal/runtime/cpuengine"
 	"os"
 	"runtime"
 	"sync/atomic"
@@ -15,17 +16,17 @@ const qwen35VLDir = "../testdata/qwen35vl-tiny"
 // greedy decode steps after, and the passes it took.
 func v3Run(t *testing.T, m *Model, chunk int) ([][]float32, int64) {
 	t.Helper()
-	prev := prefillChunkRows
-	prefillChunkRows = chunk
-	defer func() { prefillChunkRows = prev }()
+	prev := cpuengine.PrefillChunkRows
+	cpuengine.PrefillChunkRows = chunk
+	defer func() { cpuengine.PrefillChunkRows = prev }()
 	ids, spans, feats, mrope, _ := v1Prompt(m)
 	cache := m.NewCache(len(ids) + 8)
-	p0 := atomic.LoadInt64(&prefillPasses)
+	p0 := atomic.LoadInt64(&cpuengine.PrefillPasses)
 	lg, err := m.prefillLogitsQwenVLSpans(context.Background(), ids, spans, feats, mrope, cache)
 	if err != nil {
 		t.Fatal(err)
 	}
-	passes := atomic.LoadInt64(&prefillPasses) - p0
+	passes := atomic.LoadInt64(&cpuengine.PrefillPasses) - p0
 	return v1Decode(t, m, cache, lg), passes
 }
 
@@ -72,7 +73,7 @@ func TestMEM5VL_qwen35Bytes(t *testing.T) {
 	}
 	defer m.Close()
 	_, _, _, _, _, _, vocab := m.Dims()
-	arch := m.w.arch
+	arch := m.w.Arch
 	hidden := arch.HiddenDim
 	const n, chunk = 200, 16
 	ids := make([]int, n)
@@ -87,15 +88,15 @@ func TestMEM5VL_qwen35Bytes(t *testing.T) {
 		feats[i] = float32(i%13) * 0.01
 	}
 	run := func(C int) []uint64 {
-		prev, prevDone := prefillChunkRows, prefillChunkDone
-		defer func() { prefillChunkRows, prefillChunkDone = prev, prevDone }()
-		prefillChunkRows = C
+		prev, prevDone := cpuengine.PrefillChunkRows, cpuengine.PrefillChunkDone
+		defer func() { cpuengine.PrefillChunkRows, cpuengine.PrefillChunkDone = prev, prevDone }()
+		cpuengine.PrefillChunkRows = C
 		var allocs []uint64
 		cache := m.NewCache(n + 8)
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
 		last, caps := ms.TotalAlloc, v2KVCaps(cache)
-		prefillChunkDone = func(i int) {
+		cpuengine.PrefillChunkDone = func(i int) {
 			runtime.ReadMemStats(&ms)
 			now := v2KVCaps(cache)
 			if i >= 0 {
@@ -113,7 +114,7 @@ func TestMEM5VL_qwen35Bytes(t *testing.T) {
 	// The key-sized scratch is the full-attention layers' worker pool at the last pass's keys (newHeadWorkerPoolK: per worker, keys
 	// and values of nKeys×hd and a row tile of scores), plus the widened K/V copies when the cache stores them narrower.
 	hd, nKeys := arch.HeadDim, n
-	workers := min(max(prefillAttnWorkersK(m.knobs, chunk, nKeys, hd, arch.NumHeads), 1), maxAttnWorkers)
+	workers := max(prefillAttnWorkersK(m.knobs, chunk, nKeys, hd, arch.NumHeads), 1)
 	tile := attnRowTileK(m.knobs, chunk, nKeys)
 	keyScratch := uint64(4 * workers * (2*nKeys*hd + tile*nKeys + 2*tile*hd + 2*hd))
 	keyScratch += uint64(4 * 2 * nKeys * arch.NumKVHeads * hd)

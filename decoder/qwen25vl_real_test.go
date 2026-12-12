@@ -6,8 +6,8 @@
 // The oracle runs a REAL image: TestQwen25VL_e2eChain is already encoder→decoder, but on SYNTHETIC pixel_values with no real
 // processor in the loop. This gate runs the real AutoImageProcessor on a real image (testdata/qwen25vl_preprocess_image.png,
 // pre-sized so smart_resize is a no-op, isolating decoder-on-real-weights from resize/bicubic parity, which
-// pin_qwen25vl_preprocess.py pins separately) through the real vision encoder and the real text decoder. Fixture:
-// scripts/pin_qwen25vl_real.py.
+// a separate golden pins) through the real vision encoder and the real text decoder. Fixture:
+// go generate -tags realckpt -run refforward ./decoder/.
 //
 // SCOPED TO THE PREFILL FORWARD ONLY, NOT GREEDY CONTINUATION. Decoding PAST an image block (m-RoPE position continuation
 // from the image grid's max position) is a different code path from plain-text m.forward(id, cache); building it here would
@@ -24,6 +24,7 @@ import (
 
 	"github.com/townsendmerino/goinfer/internal/vision"
 
+	"github.com/townsendmerino/goinfer/internal/runtime/rope"
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
 	"github.com/townsendmerino/goinfer/internal/testgate"
 )
@@ -34,7 +35,7 @@ func TestQwen25VLReal_gate(t *testing.T) {
 	const golden = "../testdata/qwen25vl_real_golden.json.gz"
 	raw, err := readGolden(golden)
 	if err != nil {
-		t.Skipf("no golden (%v) — run scripts/pin_qwen25vl_real.py", err)
+		t.Skipf("no golden (%v) — run go generate -tags realckpt -run refforward ./decoder/", err)
 	}
 	var g struct {
 		InputIDs     []int     `json:"input_ids"`
@@ -65,11 +66,11 @@ func TestQwen25VLReal_gate(t *testing.T) {
 		t.Fatalf("Load(%s): %v", ckpt, err)
 	}
 	defer m.Close()
-	if m.w.arch.Name != "qwen2_5_vl" {
-		t.Fatalf("arch = %q, want qwen2_5_vl", m.w.arch.Name)
+	if m.w.Arch.Name != "qwen2_5_vl" {
+		t.Fatalf("arch = %q, want qwen2_5_vl", m.w.Arch.Name)
 	}
 
-	mropePos, err := mropePositions(g.InputIDs, g.ImageToken, g.GridTHW, merge)
+	mropePos, err := rope.MRoPEPositions(g.InputIDs, g.ImageToken, g.GridTHW, merge)
 	if err != nil {
 		t.Fatalf("mropePositions: %v", err)
 	}
@@ -84,8 +85,11 @@ func TestQwen25VLReal_gate(t *testing.T) {
 	if gotArg != g.Argmax {
 		t.Errorf("argmax = %d, want %d", gotArg, g.Argmax)
 	}
-	if cos < 0.99 { // same floor TestQwen25VL_e2eChain uses — the vision path is looser than text-only
-		t.Errorf("last-logit cosine %.6f < 0.99", cos)
+	// Relative L2, not cosine: a wrong position layout moves these logits a few percent and still reads a cosine above 0.999.
+	rel := relL2(logits, g.LastLogits)
+	t.Logf("qwen2.5-VL-3B relative L2 %.3g", rel)
+	if rel > 1e-5 {
+		t.Errorf("last-logit relative L2 %.3g > 1e-5", rel)
 	}
 	// Real-weight vision encoder + real-weight decoder, on a real (if pre-sized) image: no
 	// greedy continuation checked here (see file doc comment), so this is a single-forward

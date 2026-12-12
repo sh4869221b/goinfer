@@ -12,6 +12,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"maps"
 	"math/rand"
 	"os"
 	"slices"
@@ -37,7 +38,7 @@ func TestResidentMemGuard(t *testing.T) {
 		ram  uint64
 		want bool
 	}{
-		// The measured failure behind residentMemFraction: gpt-oss-20b's weights on a 16 GB MacBook. It must be refused.
+		// The measured failure behind metalStaticCeiling's share: gpt-oss-20b's weights on a 16 GB MacBook. It must be refused.
 		{"gptoss20b_on_16gb", 11280 * gb / 1000, 16 * uint64(gb), false},
 		// Ordinary models on the same machine (qwen2.5-coder 0.5B and 1.5B int4) must still go resident; a guard that refused these would
 		// be worse than none.
@@ -62,7 +63,7 @@ func TestResidentMemGuard(t *testing.T) {
 	}
 }
 
-// TestMetalMemoryCeiling_takesTheStricterBound pins that the combined ceiling equals the static ram*residentMemFraction figure
+// TestMetalMemoryCeiling_takesTheStricterBound pins that the combined ceiling equals the static metalStaticCeiling figure
 // whenever the live probe is unknown or looser, and the live figure whenever that is tighter, never wider: a live figure allowed to
 // widen the ceiling would reopen the darwin-UBC "guard that inverts under pressure" failure metalMemoryCeiling's doc comment
 // explains.
@@ -254,7 +255,7 @@ func TestResidentNeedBytes_honorsPagingSlots(t *testing.T) {
 	// so skip rather than fail when it's absent, matching decoder's own convention for this fixture.
 	const ckpt = "../../testdata/gemma4-moe-tiny"
 	if _, err := os.Stat(ckpt); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no tiny checkpoint (%s) — run scripts/pin_gemma4_moe_forward.py", ckpt)
+		t.Skipf("no tiny checkpoint (%s) — its generator was removed and is in git history", ckpt)
 	}
 	m, err := decoder.Load(ckpt, decoder.Options{Quant: "f32"})
 	if err != nil {
@@ -579,7 +580,7 @@ func opLayer(o program.Op) []program.Op {
 	norm := program.Op{Kind: program.OpNorm, Norm: program.NormParams{Slot: program.SlotPreAttn, Form: program.NormRMS}}
 	res := program.Op{Kind: program.OpResidual}
 	switch o.Kind {
-	case program.OpGemma4MoE, program.OpPLE, program.OpLayerScale:
+	case program.OpGemma4MoE, program.OpPLE, program.OpLayerScale, program.OpInkling2:
 		return []program.Op{o}
 	case program.OpProjQKV, program.OpProjO, program.OpAttention:
 		o = program.Op{Kind: program.OpAttention}
@@ -598,7 +599,7 @@ func opLayer(o program.Op) []program.Op {
 // layer of each FFN form (and one past the last), Metal's table has a step exactly when the walker accepts the layer.
 func TestLayerSteps_tableEqualsWalker(t *testing.T) {
 	var cases []program.Op
-	for k := program.OpNorm; k <= program.OpLayerScale+1; k++ {
+	for k := program.OpNorm; k <= program.OpInkling2+1; k++ {
 		if k != program.OpFFN && k != program.OpNorm && k != program.OpResidual {
 			cases = append(cases, program.Op{Kind: k})
 		}
@@ -636,7 +637,7 @@ func TestBuildLayerSteps_matchesTheLoadedBlocks(t *testing.T) {
 	parallel := append(slices.Clone(dense[:4]), dense[6], program.Op{Kind: program.OpResidual, Res: program.ResidualParams{Two: true}})
 	build := func(ops []program.Op, L residLayer, q4k bool) error {
 		parallel := slices.ContainsFunc(ops, func(o program.Op) bool { return o.Kind == program.OpResidual && o.Res.Two })
-		r := &resident{layers: []residLayer{L}, q4kLane: q4k, parallelBlock: parallel, decode: decodeShape{act: uint32(program.ActSiLU)}}
+		r := &resident{layers: []residLayer{L}, q4kState: q4kState{q4kLane: q4k}, parallelBlock: parallel, decode: decodeShape{act: uint32(program.ActSiLU)}}
 		return r.buildLayerSteps(&program.Program{Layers: [][]program.Op{ops}})
 	}
 	nonEmpty := (Buffer{}).At(1)
@@ -735,7 +736,6 @@ func testSwitches() []leakSwitch {
 		sw("dnSeqOldForTest", &dnSeqOldForTest),
 		sw("dnetInt8DeclineOffForTest", &dnetInt8DeclineOffForTest),
 		sw("dnetPrefillOn", &dnetPrefillOn),
-		sw("eg2Block", &eg2Block),
 		sw("emodelBatchDefect", &emodelBatchDefect),
 		sw("emodelBatchedOn", &emodelBatchedOn),
 		sw("exactAttnTileForTest", &exactAttnTileForTest),
@@ -754,11 +754,6 @@ func testSwitches() []leakSwitch {
 		sw("gemma4FFNSplitOffForTest", &gemma4FFNSplitOffForTest),
 		sw("gemvExtOn", &gemvExtOn),
 		sw("greedyChainOff", &greedyChainOff),
-		sw("gridIdleRelease", &gridIdleRelease),
-		sw("gridReleaseCeiling", &gridReleaseCeiling),
-		sw("gridReleaseOffForTest", &gridReleaseOffForTest),
-		sw("gridScratchAllForTest", &gridScratchAllForTest),
-		sw("gvKeepF32ForAB", &gvKeepF32ForAB),
 		sw("ksc2OldDownForTest", &ksc2OldDownForTest),
 		sw("ksd7OldDequantForTest", &ksd7OldDequantForTest),
 		sw("kvCopyFailAfterForTest", &kvCopyFailAfterForTest),
@@ -813,7 +808,6 @@ func testSwitches() []leakSwitch {
 		sw("prefillSteelAttnOff", &prefillSteelAttnOff),
 		sw("promptStepAboveFloor", &promptStepAboveFloor),
 		sw("q4kNativeOffForTest", &q4kNativeOffForTest),
-		sw("siglipForceInt8", &siglipForceInt8),
 		sw("skipPagedInt4CheckForTest", &skipPagedInt4CheckForTest),
 		sw("stepNonGatedRow0PlantForTest", &stepNonGatedRow0PlantForTest),
 		sw("stepPrefillAllHeads", &stepPrefillAllHeads),
@@ -863,33 +857,37 @@ func TestSwitchGuard_namesALeak(t *testing.T) {
 // _test.go file in this directory assigns is in testSwitches, so a new switch cannot be left out of the guard.
 func TestSwitchGuard_coversEveryAssignedSwitch(t *testing.T) {
 	fset := token.NewFileSet()
-	pkgs, err := parser.ParseDir(fset, ".", nil, 0)
+	names, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
+	files := map[string]*ast.File{} // every .go file, whatever its build tags
+	for _, fn := range names {
+		if files[fn], err = parser.ParseFile(fset, fn, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
 	scalar := map[string]bool{"bool": true, "int": true, "int64": true, "float32": true, "string": true}
 	vars := map[string]bool{}
-	for _, p := range pkgs {
-		for fn, f := range p.Files {
-			if strings.HasSuffix(fn, "_test.go") {
+	for fn, f := range files {
+		if strings.HasSuffix(fn, "_test.go") {
+			continue
+		}
+		for _, d := range f.Decls {
+			g, ok := d.(*ast.GenDecl)
+			if !ok || g.Tok != token.VAR {
 				continue
 			}
-			for _, d := range f.Decls {
-				g, ok := d.(*ast.GenDecl)
-				if !ok || g.Tok != token.VAR {
-					continue
-				}
-				for _, sp := range g.Specs {
-					vs := sp.(*ast.ValueSpec)
-					for i, n := range vs.Names {
-						if id, ok := vs.Type.(*ast.Ident); ok && scalar[id.Name] {
+			for _, sp := range g.Specs {
+				vs := sp.(*ast.ValueSpec)
+				for i, n := range vs.Names {
+					if id, ok := vs.Type.(*ast.Ident); ok && scalar[id.Name] {
+						vars[n.Name] = true
+					} else if vs.Type == nil && i < len(vs.Values) {
+						if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind != token.IMAG {
 							vars[n.Name] = true
-						} else if vs.Type == nil && i < len(vs.Values) {
-							if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind != token.IMAG {
-								vars[n.Name] = true
-							} else if id, ok := vs.Values[i].(*ast.Ident); ok && (id.Name == "true" || id.Name == "false") {
-								vars[n.Name] = true
-							}
+						} else if id, ok := vs.Values[i].(*ast.Ident); ok && (id.Name == "true" || id.Name == "false") {
+							vars[n.Name] = true
 						}
 					}
 				}
@@ -901,22 +899,20 @@ func TestSwitchGuard_coversEveryAssignedSwitch(t *testing.T) {
 		listed[s.name] = true
 	}
 	var missing []string
-	for _, p := range pkgs {
-		for fn, f := range p.Files {
-			if !strings.HasSuffix(fn, "_test.go") {
-				continue
-			}
-			ast.Inspect(f, func(n ast.Node) bool {
-				if a, ok := n.(*ast.AssignStmt); ok {
-					for _, l := range a.Lhs {
-						if id, ok := l.(*ast.Ident); ok && vars[id.Name] && !listed[id.Name] && !slices.Contains(missing, id.Name) {
-							missing = append(missing, id.Name)
-						}
+	for fn, f := range files {
+		if !strings.HasSuffix(fn, "_test.go") {
+			continue
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if a, ok := n.(*ast.AssignStmt); ok {
+				for _, l := range a.Lhs {
+					if id, ok := l.(*ast.Ident); ok && vars[id.Name] && !listed[id.Name] && !slices.Contains(missing, id.Name) {
+						missing = append(missing, id.Name)
 					}
 				}
-				return true
-			})
-		}
+			}
+			return true
+		})
 	}
 	slices.Sort(missing)
 	if len(missing) > 0 {
@@ -1075,4 +1071,83 @@ func TestLedger_everyMetalAllocationNamesALine(t *testing.T) {
 		t.Fatalf("read %d source files", read)
 	}
 	t.Logf("read %d non-test files", read)
+}
+
+// TestResidentModel_everyMethodIsCalled holds residentModel to the methods the package's production code calls through it:
+// a method nothing calls fails, so the interface stays the exact list of what the resident builder reads from a Model. A call
+// counts when its receiver is a parameter, variable or struct field declared residentModel, or it is a method expression on
+// the interface itself.
+func TestResidentModel_everyMethodIsCalled(t *testing.T) {
+	fset := token.NewFileSet()
+	isRM := func(e ast.Expr) bool { id, ok := e.(*ast.Ident); return ok && id.Name == "residentModel" }
+	declared := map[string]bool{}
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := map[string]bool{}
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, parser.ParseComments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(f.Comments[0].Text(), "goinfer_testhooks") {
+			continue // test-only builds; a call there does not justify a method
+		}
+		names := map[string]bool{} // identifiers declared residentModel anywhere in this file, fields included
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.TypeSpec:
+				if n.Name.Name == "residentModel" {
+					for _, m := range n.Type.(*ast.InterfaceType).Methods.List {
+						for _, id := range m.Names {
+							declared[id.Name] = true
+						}
+					}
+				}
+			case *ast.Field:
+				if isRM(n.Type) {
+					for _, id := range n.Names {
+						names[id.Name] = true
+					}
+				}
+			case *ast.ValueSpec:
+				if isRM(n.Type) {
+					for _, id := range n.Names {
+						names[id.Name] = true
+					}
+				}
+			}
+			return true
+		})
+		ast.Inspect(f, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			switch x := sel.X.(type) {
+			case *ast.Ident:
+				if names[x.Name] || x.Name == "residentModel" {
+					called[sel.Sel.Name] = true
+				}
+			case *ast.SelectorExpr:
+				if names[x.Sel.Name] {
+					called[sel.Sel.Name] = true
+				}
+			}
+			return true
+		})
+	}
+	if len(declared) == 0 {
+		t.Fatal("found no residentModel interface; the scan is broken")
+	}
+	for _, m := range slices.Sorted(maps.Keys(declared)) {
+		if !called[m] {
+			t.Errorf("residentModel.%s is called nowhere in the package's production code; drop it from the interface", m)
+		}
+	}
+	t.Logf("residentModel: %d methods, all called", len(declared))
 }

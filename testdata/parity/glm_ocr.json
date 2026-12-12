@@ -6,18 +6,19 @@
   ],
   "own": [
     "decoder/glm_ocr_test.go",
-    "scripts/pin_glm_ocr_tiny.py",
-    "decoder/arch_glm_ocr.go"
+    "internal/runtime/families/glm_ocr_test.go",
+    "internal/runtime/families/arch_glm_ocr.go",
+    "decoder/config/config_glmocr.go"
   ],
   "programs": [
     "testdata/glm-ocr-tiny"
   ],
-  "deps_hash": "sha256:3ead60c98c4de0b35bfaf370f1403653347d6cefb95daef25a4bf100fa286855",
+  "deps_hash": "sha256:2b49ef64059187c536b9a9e6fe7e268ac8e5463ace242e6f675ca24c7c9c8d63",
   "status": "experimental",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (glm-ocr-tiny seeded fixture: GlmOcrForConditionalGeneration text-only, head_dim 32 != hidden/heads, GQA, fused gate_up, pairwise m-RoPE config, MTP layer skipped)",
-  "machine": "linux-amd64",
+  "validated_at": "d626689cd",
+  "date": "2026-12-05",
+  "reference": "refforward float64 (glm-ocr-tiny seeded fixture: GlmOcrForConditionalGeneration text-only, head_dim 32 != hidden/heads, GQA, fused gate_up, pairwise m-RoPE config, MTP layer skipped)",
+  "machine": "darwin-arm64",
   "method": "tiny-golden",
   "metrics": {
     "argmax_pct": 100.0,

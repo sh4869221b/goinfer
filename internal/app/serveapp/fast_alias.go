@@ -1,7 +1,7 @@
 package serveapp
 
 import (
-	"encoding/json"
+	"context"
 	"net/http"
 	"strings"
 )
@@ -64,29 +64,30 @@ func (s *server) fastRoute(r *http.Request, model *string) (fast bool) {
 	return true
 }
 
-func (r *chatReq) applyFast() {
-	if r.ChatTemplateKwargs == nil {
-		r.ChatTemplateKwargs = map[string]json.RawMessage{}
-	} else { // the request's own map is not shared with anything else, but do not edit a caller's value in place
-		m := make(map[string]json.RawMessage, len(r.ChatTemplateKwargs)+1)
-		for k, v := range r.ChatTemplateKwargs {
-			m[k] = v
-		}
-		r.ChatTemplateKwargs = m
+type kvReadOnlyKey struct{}
+
+func withKVReadOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, kvReadOnlyKey{}, true)
+}
+
+func kvReadOnlyFrom(ctx context.Context) bool {
+	if ctx == nil {
+		return false
 	}
-	r.ChatTemplateKwargs["enable_thinking"] = json.RawMessage("false")
-	r.ThinkingTokenBudget = nil
+	ro, _ := ctx.Value(kvReadOnlyKey{}).(bool)
+	return ro
 }
 
-func (r *responseReq) applyFast() {
-	r.Reasoning = &struct {
-		Effort string `json:"effort"`
-	}{Effort: "none"}
+func kvReadOnlyHeader(r *http.Request) bool {
+	v := strings.TrimSpace(r.Header.Get("X-Goinfer-KV-Read-Only"))
+	return v == "1" || strings.EqualFold(v, "true")
 }
 
-func (r *anthropicReq) applyFast() {
-	r.Thinking = &struct {
-		Type         string `json:"type"`
-		BudgetTokens int    `json:"budget_tokens"`
-	}{Type: "disabled"}
+// routeKVReadOnly marks r's context read-only for KV eviction and snapshot admission when the request routed through
+// the fast alias or set X-Goinfer-KV-Read-Only.
+func routeKVReadOnly(r *http.Request, fast bool) *http.Request {
+	if fast || kvReadOnlyHeader(r) {
+		return r.WithContext(withKVReadOnly(r.Context()))
+	}
+	return r
 }

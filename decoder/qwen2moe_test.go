@@ -21,7 +21,8 @@ import (
 // exercises the routed-expert sum, the shared expert, and the sigmoid gate.
 //
 //	hf download katuni4ka/tiny-random-qwen1.5-moe --local-dir testdata/tiny-qwen2-moe
-//	.venv/bin/python scripts/pin_llama_forward.py testdata/tiny-qwen2-moe qwen2moe
+//
+// The golden's generator, scripts/pin_llama_forward.py, was removed (git history).
 const (
 	qwen2moeModelDir        = "../testdata/tiny-qwen2-moe"
 	qwen2moeForwardGolden   = "../testdata/qwen2moe_forward_golden.json"
@@ -31,7 +32,7 @@ const (
 func TestQwen2Moe_forwardParity(t *testing.T) {
 	raw, err := os.ReadFile(qwen2moeForwardGolden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no qwen2_moe golden at %s — regenerate with scripts/pin_llama_forward.py", qwen2moeForwardGolden)
+		t.Skipf("no qwen2_moe golden at %s — its generator was removed (see git history)", qwen2moeForwardGolden)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -46,7 +47,7 @@ func TestQwen2Moe_forwardParity(t *testing.T) {
 	// fixture must SKIP, like the siblings.
 	for _, f := range []string{"/model.safetensors", "/config.json"} {
 		if _, err := os.Stat(qwen2moeModelDir + f); errors.Is(err, fs.ErrNotExist) {
-			t.Skipf("qwen2_moe checkpoint at %s is missing %s — regenerate with scripts/pin_llama_forward.py",
+			t.Skipf("qwen2_moe checkpoint at %s is missing %s — its generator was removed (see git history)",
 				qwen2moeModelDir, strings.TrimPrefix(f, "/"))
 		}
 	}
@@ -55,16 +56,16 @@ func TestQwen2Moe_forwardParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if m.w.arch.Name != "qwen2_moe" {
-		t.Fatalf("resolved arch %q, want qwen2_moe", m.w.arch.Name)
+	if m.w.Arch.Name != "qwen2_moe" {
+		t.Fatalf("resolved arch %q, want qwen2_moe", m.w.Arch.Name)
 	}
-	if m.w.arch.MoE == nil || m.w.arch.MoE.SharedIntermediateDim == 0 {
-		t.Fatalf("shared-expert MoE not configured (MoE=%v)", m.w.arch.MoE)
+	if m.w.Arch.MoE == nil || m.w.Arch.MoE.SharedIntermediateDim == 0 {
+		t.Fatalf("shared-expert MoE not configured (MoE=%v)", m.w.Arch.MoE)
 	}
 	// The routed experts, shared expert, and sigmoid gate all loaded.
 	l0 := &m.w.Layers[0]
-	if len(l0.Experts) != m.w.arch.MoE.NumExperts {
-		t.Fatalf("layer 0 has %d experts, want %d", len(l0.Experts), m.w.arch.MoE.NumExperts)
+	if len(l0.Experts) != m.w.Arch.MoE.NumExperts {
+		t.Fatalf("layer 0 has %d experts, want %d", len(l0.Experts), m.w.Arch.MoE.NumExperts)
 	}
 	if l0.SharedExpert.Gate.Rows() == 0 || l0.SharedGate.Rows() == 0 {
 		t.Fatalf("shared expert / gate not loaded for layer 0")

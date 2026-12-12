@@ -5,8 +5,8 @@
     "quant"
   ],
   "own": [
-    "decoder/arch_plamo3.go",
-    "decoder/weights_plamo3.go"
+    "internal/runtime/families/arch_plamo3.go",
+    "internal/runtime/wbuild/weights_plamo3.go"
   ],
   "programs": [
     "testdata/plamo3-tiny"

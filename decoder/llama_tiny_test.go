@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
@@ -22,7 +23,7 @@ import (
 func TestLlamaTiny_textParity(t *testing.T) {
 	raw, err := os.ReadFile("../testdata/llama_tiny_text_golden.json")
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skip("no golden — run scripts/pin_llama_tiny.py")
+		t.Skip("no golden — run go generate -run refforward ./decoder/")
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
@@ -39,17 +40,17 @@ func TestLlamaTiny_textParity(t *testing.T) {
 	}
 	const ckpt = "../testdata/llama-tiny"
 	if _, err := os.Stat(ckpt); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no tiny checkpoint (%s) — run scripts/pin_llama_tiny.py", ckpt)
+		t.Skipf("no tiny checkpoint (%s) — restore the committed fixture (built by its pin script; refforward's docs/anchors.md names it)", ckpt)
 	}
 	m, err := Load(ckpt, Options{Quant: "f32"})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 	defer m.Close()
-	if m.w.arch.Name != "llama" {
-		t.Fatalf("arch = %q, want llama — the fixture is meant to pin the BASELINE arch", m.w.arch.Name)
+	if m.w.Arch.Name != "llama" {
+		t.Fatalf("arch = %q, want llama — the fixture is meant to pin the BASELINE arch", m.w.Arch.Name)
 	}
-	if m.w.arch.TiedLMHead {
+	if m.w.Arch.TiedLMHead {
 		t.Fatal("fixture resolved as tied; it is built untied on purpose, so a tied read here " +
 			"means the config was misparsed and the LMHead path is not being exercised")
 	}
@@ -93,7 +94,7 @@ func TestLlamaTiny_textParity(t *testing.T) {
 
 	// A MATCHING ARGMAX MEANS LITTLE ON ITS OWN — both LFM2 bugs held argmax while the logit
 	// cosine was 0.897. The greedy continuation is the part that compounds.
-	cur := append([]int(nil), g.PromptIDs...)
+	cur := slices.Clone(g.PromptIDs)
 	cont := make([]int, 0, g.NNew)
 	c2 := m.NewCache(len(cur) + g.NNew)
 	var lg []float32

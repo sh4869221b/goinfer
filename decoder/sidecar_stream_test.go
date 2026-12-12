@@ -28,7 +28,7 @@ import (
 func TestGIWRoundTripPreservesRouterBias(t *testing.T) {
 	gguf := filepath.Join("..", "testdata", "glm-tiny.gguf")
 	if _, err := os.Stat(gguf); err != nil {
-		t.Skipf("no tiny GLM GGUF at %s — run scripts/pin_glm_tiny_gguf.py", gguf)
+		t.Skipf("no tiny GLM GGUF at %s — its generator was removed (see git history)", gguf)
 	}
 	// The tiny fixture carries no tokenizer, so go through the weights serializer
 	// directly (StreamTranscodeGGUF → LoadSerializedWeights) rather than the full.
@@ -59,7 +59,7 @@ func TestGIWRoundTripPreservesRouterBias(t *testing.T) {
 func TestStreamTranscode_ctxCancel_M21(t *testing.T) {
 	gguf := filepath.Join("..", "testdata", "glm-tiny.gguf")
 	if _, err := os.Stat(gguf); err != nil {
-		t.Skipf("no tiny GLM GGUF at %s — run scripts/pin_glm_tiny_gguf.py", gguf)
+		t.Skipf("no tiny GLM GGUF at %s — its generator was removed (see git history)", gguf)
 	}
 	checkStreamTranscodeCancelled(t, gguf, "glm-tiny")
 }
@@ -173,7 +173,7 @@ func giwFixture(t *testing.T) string {
 	t.Helper()
 	gguf := filepath.Join("..", "testdata", "glm-tiny.gguf")
 	if _, err := os.Stat(gguf); err != nil {
-		t.Skipf("no tiny GLM GGUF at %s — run scripts/pin_glm_tiny_gguf.py", gguf)
+		t.Skipf("no tiny GLM GGUF at %s — its generator was removed (see git history)", gguf)
 	}
 	return gguf
 }
@@ -474,13 +474,13 @@ func TestTranscode_realGGUFSucceedsAndPublishedBundleLoads(t *testing.T) {
 // partial bundle where the cache lookup will find it.
 func TestTranscode_writesViaTempThenRenames(t *testing.T) {
 	fset := token.NewFileSet()
-	af, err := parser.ParseFile(fset, "sidecar.go", nil, 0)
+	af, err := parser.ParseFile(fset, "../internal/runtime/sidecar/sidecar.go", nil, 0)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
 	var fn *ast.FuncDecl
 	ast.Inspect(af, func(n ast.Node) bool {
-		if d, ok := n.(*ast.FuncDecl); ok && d.Name.Name == "TranscodeGIWTimed" { // the GGUF branch's body; TranscodeGIW wraps it
+		if d, ok := n.(*ast.FuncDecl); ok && d.Name.Name == "TranscodeTimed" { // the GGUF branch's body; TranscodeGIW wraps it
 			fn = d
 		}
 		return true
@@ -499,8 +499,15 @@ func TestTranscode_writesViaTempThenRenames(t *testing.T) {
 		if !ok {
 			return true
 		}
-		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "publishGIW" && len(call.Args) == 2 && render(call.Args[1]) == "out" {
+		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "PublishGIW" && len(call.Args) == 3 && render(call.Args[2]) == "out" {
 			renamedToFinal++
+			return true
+		}
+		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "createTempGIW" && len(call.Args) == 1 { // os.OpenFile with O_EXCL
+			creates++
+			if render(call.Args[0]) == "out" {
+				createdFinal++
+			}
 			return true
 		}
 		sel, ok := call.Fun.(*ast.SelectorExpr)
@@ -538,13 +545,13 @@ func TestTranscode_writesViaTempThenRenames(t *testing.T) {
 // TestTranscode_writesViaTempThenRenames, targeting transcodeDir instead.
 func TestTranscodeDir_writesViaTempThenRenames(t *testing.T) {
 	fset := token.NewFileSet()
-	af, err := parser.ParseFile(fset, "sidecar.go", nil, 0)
+	af, err := parser.ParseFile(fset, "../internal/runtime/sidecar/sidecar.go", nil, 0)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
 	var fn *ast.FuncDecl
 	ast.Inspect(af, func(n ast.Node) bool {
-		if d, ok := n.(*ast.FuncDecl); ok && d.Name.Name == "transcodeDir" {
+		if d, ok := n.(*ast.FuncDecl); ok && d.Name.Name == "TranscodeDir" {
 			fn = d
 		}
 		return true
@@ -563,8 +570,15 @@ func TestTranscodeDir_writesViaTempThenRenames(t *testing.T) {
 		if !ok {
 			return true
 		}
-		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "publishGIW" && len(call.Args) == 2 && render(call.Args[1]) == "out" {
+		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "PublishGIW" && len(call.Args) == 3 && render(call.Args[2]) == "out" {
 			renamedToFinal++
+			return true
+		}
+		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "createTempGIW" && len(call.Args) == 1 { // os.OpenFile with O_EXCL
+			creates++
+			if render(call.Args[0]) == "out" {
+				createdFinal++
+			}
 			return true
 		}
 		sel, ok := call.Fun.(*ast.SelectorExpr)

@@ -1,3 +1,5 @@
+//go:build darwin
+
 package metal
 
 import (
@@ -16,6 +18,7 @@ type (
 const (
 	stepAttention   = program.SublayerAttention
 	stepDeltaNet    = program.SublayerDeltaNet
+	stepShortConv   = program.SublayerShortConv
 	stepMamba       = program.SublayerMamba
 	stepMLA         = program.SublayerMLA
 	stepGemma4MoE   = program.SublayerGemma4MoE
@@ -24,6 +27,7 @@ const (
 	stepDenseFFN    = program.SublayerDenseFFN
 	stepPLE         = program.SublayerPLE
 	stepLayerScale  = program.SublayerLayerScale
+	stepInkling2    = program.SublayerInkling2
 )
 
 // layerStepsOf and checkStepClaims are program.SublayersOf and program.CheckSublayerClaims, whose declines name Metal.
@@ -61,6 +65,9 @@ func (r *resident) buildLayerSteps(p *program.Program) error {
 			if err := r.checkFFNWalk(L, s, stepOps[i]); err != nil {
 				return fmt.Errorf("layer %d: %w", l, err)
 			}
+			if err := r.checkInkling2Walk(l, L, s.Kind, stepOps[i]); err != nil {
+				return fmt.Errorf("layer %d: %w", l, err)
+			}
 		}
 		if want := r.loadedSteps(L); !slices.Equal(steps, want) {
 			return fmt.Errorf("layer %d: the program's steps are %v and the layer's build loaded %v", l, steps, want)
@@ -76,10 +83,15 @@ func (r *resident) buildLayerSteps(p *program.Program) error {
 
 // loadedSteps is the steps layer L's build loaded the weights for, in the order the layer body runs them.
 func (r *resident) loadedSteps(L *residLayer) []layerStep {
+	if L.ink != nil {
+		return []layerStep{stepInkling2}
+	}
 	var s []layerStep
 	switch {
 	case L.delta != nil:
 		s = append(s, stepDeltaNet)
+	case L.sconv != nil:
+		s = append(s, stepShortConv)
 	case L.mamba != nil:
 		s = append(s, stepMamba)
 	case L.mla != nil:

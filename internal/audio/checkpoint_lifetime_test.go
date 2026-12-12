@@ -5,16 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"testing"
 	"weak"
 
-	"github.com/townsendmerino/aikit/embed"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 )
 
 // stTensor is one F32 tensor of a test checkpoint.
@@ -34,14 +35,9 @@ func writeF32Checkpoint(t *testing.T, dir string, config any, tensors map[string
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), cfg, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	names := make([]string, 0, len(tensors))
-	for n := range tensors {
-		names = append(names, n)
-	}
-	sort.Strings(names)
 	header := map[string]any{}
 	var payload []byte
-	for _, n := range names {
+	for _, n := range slices.Sorted(maps.Keys(tensors)) {
 		tt := tensors[n]
 		raw := make([]byte, 4*len(tt.data))
 		for i, v := range tt.data {
@@ -71,7 +67,7 @@ type tensorSet struct {
 }
 
 func newTensorSet() *tensorSet {
-	return &tensorSet{m: map[string]stTensor{}, rng: rand.New(rand.NewSource(3))}
+	return &tensorSet{m: map[string]stTensor{}, rng: rand.New(rand.NewPCG(3, 0))}
 }
 
 func (s *tensorSet) add(name string, shape ...int) {
@@ -110,7 +106,7 @@ func whisperTensors(s *tensorSet, prefix string, D, mels, ffn int) {
 
 // featsOf is n seeded feature values.
 func featsOf(n int) []float32 {
-	rng := rand.New(rand.NewSource(5))
+	rng := rand.New(rand.NewPCG(5, 0))
 	f := make([]float32, n)
 	for i := range f {
 		f[i] = float32(rng.NormFloat64())
@@ -150,9 +146,7 @@ func audioLifetimeCases() []lifetimeCase {
 			write: func(t *testing.T, dir string) {
 				const inter, H = 4 * D, 3
 				audio := map[string]any{"intermediate_size": inter}
-				for k, v := range whisperCfg {
-					audio[k] = v
-				}
+				maps.Copy(audio, whisperCfg)
 				s := newTensorSet()
 				whisperTensors(s, "audio_tower.", D, mels, ffn)
 				s.add("multi_modal_projector.linear_1.weight", H, inter)
@@ -219,7 +213,7 @@ func audioLifetimeCases() []lifetimeCase {
 // must keep the file it opened reachable for as long as the encoder lives. The file is watched through a weak pointer, so a loader that drops it fails here, after a few GC cycles,
 // instead of reading unmapped memory later. Then Close must release it: the forward errors, and a second Close is a no-op.
 //
-// Since v1.71.0 nothing unmaps a dropped file at all (embed.SafetensorsFile.Close is the only release), so a loader that dropped its file would leak its mapping rather than
+// Since v1.71.0 nothing unmaps a dropped file at all (safetensors.SafetensorsFile.Close is the only release), so a loader that dropped its file would leak its mapping rather than
 // crash, and this test cannot go red on its own: it pins the ownership the encoders' Close relies on, and guards against an automatic release ever coming back. Measured
 // 2026-10-17, with the finalizer the tree had then made to run: a loader that drops its file fails here (all three loaders, 3/3 rounds), and without the pre-forward
 // check the forward over the unmapped weights is a SIGSEGV.
@@ -228,8 +222,8 @@ func TestAudioLoaders_holdTheirCheckpointUntilClose(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
 			c.write(t, dir)
-			var opened weak.Pointer[embed.SafetensorsFile]
-			testHookOpenedCheckpoint = func(st *embed.SafetensorsFile) { opened = weak.Make(st) }
+			var opened weak.Pointer[safetensors.SafetensorsFile]
+			testHookOpenedCheckpoint = func(st *safetensors.SafetensorsFile) { opened = weak.Make(st) }
 			t.Cleanup(func() { testHookOpenedCheckpoint = nil })
 
 			run, closeFn, err := c.load(dir)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"math"
 	"os"
+	"slices"
 	"testing"
 
 	gc "github.com/eitamring/gocudrv/cuda"
@@ -15,8 +16,8 @@ import (
 // TestMoEExpertMajorGemma4CUDA_bitIdentical is the gemma4 extension's gate, mirroring
 // TestMoEExpertMajorCUDA_bitIdentical exactly (cuda/moe_expert_major_test.go's own header explains
 // why topK must be >= 3 to catch an accumulation-order regression at all — 2-term float addition is
-// exactly commutative). testdata/gemma4-moe-tiny-k3 is the same pin_gemma4_moe_forward.py fixture
-// family (PIN_TOPK=3), built for this test.
+// exactly commutative). testdata/gemma4-moe-tiny-k3 is the gemma4-moe-tiny fixture family
+// with top-k 3 (PIN_TOPK=3 in its removed generator, scripts/pin_gemma4_moe_forward.py; git history), built for this test.
 func TestMoEExpertMajorGemma4CUDA_bitIdentical(t *testing.T) {
 	// The W4A8 decode, which this test holds to the W4A8 CPU or prefill path; the float-activation decode a Gemma 4 MoE
 	// takes by default has its own gate (TestGemma4MoE_floatParity).
@@ -62,7 +63,7 @@ func TestMoEExpertMajorGemma4CUDA_bitIdentical(t *testing.T) {
 		var s uint32 = 7373
 		for i := range embs {
 			s = s*1664525 + 1013904223
-			embs[i] = append([]float32(nil), mc.EmbedResidentForTest(int(s>>8)%(vocab-1))...)
+			embs[i] = slices.Clone(mc.EmbedResidentForTest(int(s>>8) % (vocab - 1)))
 		}
 		before := cudaMoeExpertMajorRuns
 		out, err := r.PrefillLast(context.Background(), embs, 0)

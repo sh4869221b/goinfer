@@ -4,6 +4,7 @@ package metal
 
 import (
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/townsendmerino/goinfer/decoder"
@@ -24,7 +25,7 @@ import (
 func TestGemma4DenseScaled_metalParity(t *testing.T) {
 	const dir = "../../testdata/gemma4-dense-scaled"
 	if _, err := os.Stat(dir); err != nil {
-		t.Skipf("no fixture (%s) — scp from the box / run scripts/pin_gemma4_dense_scaled.py", dir)
+		t.Skipf("no fixture (%s) — scp from the box; its generator was removed and is in git history", dir)
 	}
 	t.Setenv("GOINFER_GEMMA4_RESIDENT", "1")
 	mg, err := decoder.Load(dir, decoder.Options{Quant: "int4"})
@@ -53,7 +54,7 @@ func TestGemma4DenseScaled_metalParity(t *testing.T) {
 	run := func(fwd func(pos, tok int) []float32) [][]float32 {
 		out := make([][]float32, len(prompt))
 		for i, tok := range prompt {
-			out[i] = append([]float32(nil), fwd(i, tok)...)
+			out[i] = slices.Clone(fwd(i, tok))
 		}
 		return out
 	}

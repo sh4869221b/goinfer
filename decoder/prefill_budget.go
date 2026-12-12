@@ -2,6 +2,8 @@ package decoder
 
 import (
 	"errors"
+	"github.com/townsendmerino/goinfer/internal/runtime/cpuengine"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -87,13 +89,16 @@ func (m *Model) AdmitPrefillMemoryShare(promptTokens, maxTokens int, residentPat
 	}
 
 	cfg := m.Config()
-	positions := promptTokens + maxTokens
+	positions := promptTokens
+	if maxTokens > 0 {
+		positions += min(maxTokens, math.MaxInt-max(promptTokens, 0)) // saturates rather than wrapping negative
+	}
 	// A request on the stateless GPU-resident path (internal/serveapp's residentPath: false for vision and adapter requests, which
 	// stay on the CPU/staged session path and need this term) never allocates the host KV priced here: generateInto allocates one
 	// lazily, only on the CPU fallback. Pricing it anyway could reject a request an 8 GB CUDA box would have served entirely in VRAM.
 	var kv int64
 	if !(residentPath && m.ResidentActive()) {
-		kv = estimateKVBytes(cfg, positions, m.hostKVF16(), m.kvI8)
+		kv = requestKVBytes(cfg, positions, m.hostKVF16(), m.kvI8)
 	}
 	// A resident that splits its prefill into blocks is priced at its own figure for one block; every other request at
 	// the batched CPU sweep's figure over the whole prompt.
@@ -110,6 +115,18 @@ func (m *Model) AdmitPrefillMemoryShare(promptTokens, maxTokens int, residentPat
 	}
 	return errors.New(msg)
 }
+
+// requestKVBytes is estimateKVBytes for a request's positions, saturated at maxRequestKVBytes where the product would overflow: no
+// context's KV costs more than twice one position's price per position (a ring layer at one position already holds its window).
+func requestKVBytes(cfg *Config, positions int, kvF16, kvI8 bool) int64 {
+	if one := estimateKVBytes(cfg, 1, kvF16, kvI8); one > 0 && int64(positions) > maxRequestKVBytes/(2*one) {
+		return maxRequestKVBytes
+	}
+	return estimateKVBytes(cfg, positions, kvF16, kvI8)
+}
+
+// maxRequestKVBytes is the most requestKVBytes prices, leaving room beside it for the scratch term so their sum cannot wrap.
+const maxRequestKVBytes = math.MaxInt64 / 2
 
 // FitBudgetSummary reports the numbers the load banner states: the context KV is priced at (what the load-time guard actually
 // used: the pin, the auto-pinned cap, or the model's own maximum), KV bytes at that context, the resident weight bytes, and the
@@ -152,7 +169,7 @@ func (m *Model) FitBudgetSummary() (ctx int, kvBytes, weightBytes, budgetBytes i
 
 // prefillScratchBytes is a stated approximation, not a full accounting of every backend's prefill scratch. Two terms:
 //
-//  1. Attention scratch: prefillAttnScratchBudget (scratch.go, 256 MiB) is a real, already-enforced hard cap (the batched-prefill
+//  1. Attention scratch: cpuengine.PrefillAttnScratchBudget (scratch.go, 256 MiB) is a real, already-enforced hard cap (the batched-prefill
 //     worker pool throttles its slot count to stay inside it, prefillAttnWorkersK), so this term is never more than the prefill
 //     path already allows itself.
 //  2. MLP/batched-matmul scratch, the dominant term that budget does not cover: gate/up activations for a batched (M-token)
@@ -161,18 +178,18 @@ func (m *Model) FitBudgetSummary() (ctx int, kvBytes, weightBytes, budgetBytes i
 //     upper bound from the model's dimensions, not a profiled number.
 func prefillScratchBytes(cfg *Config, promptTokens int) int64 {
 	if cfg == nil || cfg.IntermediateDim <= 0 || promptTokens <= 0 {
-		return prefillAttnScratchBudget
+		return cpuengine.PrefillAttnScratchBudget
 	}
 	mlp := int64(2*4) * int64(cfg.IntermediateDim) * int64(promptTokens) // gate + up, f32
-	return prefillAttnScratchBudget + mlp
+	return cpuengine.PrefillAttnScratchBudget + mlp
 }
 
 // hostKVF16 reports whether the CPU (host) KV cache this model builds is f16: requested and allowed for the family.
-func (m *Model) hostKVF16() bool { return m.kvH && m.w.arch.kvF16OK() }
+func (m *Model) hostKVF16() bool { return m.kvH && m.w.Arch.KVF16OK() }
 
 // CPUKVPrecision is the precision the CPU (host) KV cache is built at: "i8", "f16" or "f32".
 func (m *Model) CPUKVPrecision() string {
-	if got, _ := ResolveKV("cpu", m.w.arch, m.opts); got != "" {
+	if got, _ := ResolveKV("cpu", m.w.Arch, m.opts); got != "" {
 		return got
 	}
 	return "f32"
@@ -183,7 +200,7 @@ func (m *Model) CPUKVF16DeclineReason() string {
 	if cpuKVRequested(m.opts) != kvPrecF16 {
 		return ""
 	}
-	if got, why := ResolveKV("cpu", m.w.arch, m.opts); got != kvPrecF16 {
+	if got, why := ResolveKV("cpu", m.w.Arch, m.opts); got != kvPrecF16 {
 		return why
 	}
 	return ""

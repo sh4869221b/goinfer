@@ -5,16 +5,16 @@
     "quant"
   ],
   "own": [
-    "decoder/arch_gemma3.go"
+    "internal/runtime/families/arch_gemma3.go"
   ],
   "programs": [
     "testdata/gemma3-vl-tiny"
   ],
-  "deps_hash": "sha256:4326c4797b42a20d9610b461d2c7e2dbf13c08a2d33bc671b970cdcdb8245713",
+  "deps_hash": "sha256:816a6e4c81ca4d1f2bd2b76ab3934c507297ebc1cc15cd42367caf11b4bc018c",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (gemma-3-4b-it, text)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (gemma-3-4b-it, text)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

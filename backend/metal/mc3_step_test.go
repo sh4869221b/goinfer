@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
-	"sort"
 	"strings"
 	"syscall"
 	"testing"
@@ -33,6 +32,12 @@ var mc3TestQuant = "int4"
 
 // mc3TestKV is the --kv the MC3 fixture loads at: "" (f16), or "i8" / "f32" for P3b-1's identity checks (p3b_rows_test.go).
 var mc3TestKV = ""
+
+// mc3TestHD96 is the Options.FlashDecodeHD96 the MC3 fixture loads with: an hd = 96 geometry takes attention_fa only under it.
+var mc3TestHD96 bool
+
+// mc3TestHD96Default is the Options.FlashDecodeHD96Default it loads with: FlashDecodeHD96 as the caller's default, not a choice.
+var mc3TestHD96Default bool
 
 func mc3Resident(t *testing.T, slots, ctx int) (*decoder.Model, *resident) {
 	t.Helper()
@@ -201,7 +206,7 @@ func moeStepResident(t *testing.T, dir string, on bool) *resident {
 // time on its own slot as today (ForwardArgmax). A B B A over 10 pairs after one warm run each; both arms' tokens must be
 // equal, and on a recurrent resident every run starts from a refill (stepCellFill). The cell starts only under the void rule's start terms (stepCellStartVoid), read after the load maps the file and
 // before the resident allocates; the reclaimable reading is recorded beside them. Swap growth over the whole cell is the
-// runner's to judge (scripts/void_rule.py watch and end). A pair voids the cell when the test process itself pages (its own
+// runner's to judge (`go run ./cmd/repotool void-rule watch` and `end`). A pair voids the cell when the test process itself pages (its own
 // major faults rise during the pair) or system swap in use grows; system-wide pageouts are recorded as context only. A
 // pair whose starting 1-minute load is above half the cores plus GOMAXPROCS voids the cell. Pass: a median rate ratio, step ÷
 // sequential, of at least 1.05 with at least 9 of 10 pairs faster; fail: a median under 1.00; parked otherwise. A fail or a
@@ -264,15 +269,15 @@ func cellPaging(t *testing.T) (swapMiB float64, pageouts int64) {
 		t.Fatal(err)
 	}
 	for line := range strings.SplitSeq(string(vs), "\n") {
-		if strings.HasPrefix(line, "Pageouts:") {
-			fmt.Sscanf(strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(line, "Pageouts:")), "."), "%d", &pageouts)
+		if after, ok := strings.CutPrefix(line, "Pageouts:"); ok {
+			fmt.Sscanf(strings.TrimSuffix(strings.TrimSpace(after), "."), "%d", &pageouts)
 		}
 	}
 	return swapMiB, pageouts
 }
 
 // stepCellStartVoid is why a timed cell may not start, or "" when it may: the void rule's start terms
-// (docs/measurements/noise-registry.md §8, scripts/void_rule.py start). The 1-minute load must not be above half of ncpu, and
+// (docs/measurements/noise-registry.md §8, `go run ./cmd/repotool void-rule start`). The 1-minute load must not be above half of ncpu, and
 // available, the fit guard's reading (probe.Reading.Available), must cover need with no margin.
 func stepCellStartVoid(load1 float64, ncpu int, available, need int64) string {
 	if limit := float64(ncpu) / 2; load1 > limit {
@@ -405,7 +410,7 @@ func op4mStepSpeed(t *testing.T, c stepSpeedCell) {
 		t.Skipf("set %s_TIMING=1 and %s_MODEL (a timed run under the timing lock)", env, env)
 	}
 	if os.Getenv("GOINFER_TIMING_LOCK") == "" {
-		t.Fatal("not under the timing lock: run through scripts/timing_lock.py run")
+		t.Fatal("not under the timing lock: run through go run ./cmd/repotool timing-lock run")
 	}
 	if strings.HasPrefix(path, "/Volumes/") || strings.HasPrefix(path, "/srv/models") {
 		t.Fatalf("%s is on the archive, not the bench set: a timing from it measures the disk", path)
@@ -486,7 +491,7 @@ func op4mStepSpeed(t *testing.T, c stepSpeedCell) {
 		if r.recurrentModel() { // every run starts from the state the fill left, as the KV rows it rewrites in place do
 			stepCellFill(t, r, fills, row, c.rows != nil)
 		}
-		cur := append([]int(nil), first...)
+		cur := slices.Clone(first)
 		var toks []int
 		t0 := time.Now()
 		for s := range steps {
@@ -562,7 +567,7 @@ func op4mStepSpeed(t *testing.T, c stepSpeedCell) {
 			faster++
 		}
 	}
-	sort.Float64s(ratios)
+	slices.Sort(ratios)
 	med := (ratios[pairs/2-1] + ratios[pairs/2]) / 2
 	verdict := "PARKED (under the feature bar, not under 1.00)"
 	switch {
@@ -841,7 +846,7 @@ func mc3IdentityDiff(t *testing.T, r *resident, depths []int) int {
 			if err := r.useKVSlot(B + m); err != nil {
 				t.Fatal(err)
 			}
-			ref[m] = append([]float32(nil), r.ForwardEmb(seqs[m].emb, seqs[m].pos)...)
+			ref[m] = slices.Clone(r.ForwardEmb(seqs[m].emb, seqs[m].pos))
 		}
 		got := mc3Step(t, r, seqs)
 		for m := range B {
@@ -1116,7 +1121,7 @@ func TestMC3Step_recurrentPromptRouteChangesNoOutput(t *testing.T) {
 // (no tracked fixture has that shape, so the resident is built by hand), runs the step's recurrent blocks. So its prompts take the
 // step only below the pass's floor, as a DeltaNet model's do.
 func TestMC3Step_recurrentBlocksWithoutDeltaNet(t *testing.T) {
-	r := &resident{recurrentStep: true, layers: []residLayer{{qGate: true}}, kvSlotBufs: make([]kvSlotBuf, 2)}
+	r := &resident{recurrentStep: true, layers: []residLayer{{qGate: true}}, kvPoolState: kvPoolState{kvSlotBufs: make([]kvSlotBuf, 2)}}
 	if !r.recurrentBlocks() {
 		t.Fatal("a gated-attention model with the recurrent blocks on does not run them")
 	}
@@ -1227,7 +1232,7 @@ func recurrentRowAtZeroDiff(t *testing.T, r *resident, plant *bool) [2]int {
 	ref := func(e []float32) []float32 {
 		bind(2)
 		r.resetRecurrent()
-		return append([]float32(nil), r.ForwardEmb(e, 0)...)
+		return slices.Clone(r.ForwardEmb(e, 0))
 	}
 	want0, want1 := ref(e0), ref(e1)
 	if plant != nil {
@@ -1393,7 +1398,7 @@ func mc3IdentityOn(t *testing.T, r *resident, depths []int) {
 			if err := r.useKVSlot(B + m); err != nil {
 				t.Fatal(err)
 			}
-			ref[m] = append([]float32(nil), r.ForwardEmb(seqs[m].emb, seqs[m].pos)...)
+			ref[m] = slices.Clone(r.ForwardEmb(seqs[m].emb, seqs[m].pos))
 		}
 		got := mc3Step(t, r, seqs)
 		rowsLabel := attnDigestRowsLabel
@@ -1471,7 +1476,7 @@ func TestMC3Step_throughput(t *testing.T) {
 	}
 	seed := uint32(7654321)
 	rnd := func() int { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return int(seed % 20000) }
-	med := func(xs []float64) float64 { v := append([]float64(nil), xs...); sort.Float64s(v); return v[len(v)/2] }
+	med := func(xs []float64) float64 { v := slices.Clone(xs); slices.Sort(v); return v[len(v)/2] }
 	for _, D := range depths {
 		for sl := 0; sl <= maxB; sl++ {
 			ids := make([]int, D)
@@ -1513,7 +1518,7 @@ func TestMC3Step_throughput(t *testing.T) {
 			for i := range per[a] {
 				ratio = append(ratio, float64(a)*per[0][i]/per[a][i])
 			}
-			sort.Float64s(ratio)
+			slices.Sort(ratio)
 			line += fmt.Sprintf("  | B=%d step %.3f ms (%.2fx a token), aggregate %.3fx [%.3f-%.3f]", a, med(per[a]), med(per[a])/med(per[0]), med(ratio), ratio[0], ratio[len(ratio)-1])
 		}
 		hb("%s", line)
@@ -1563,7 +1568,7 @@ func TestMC3Step_drawsMatchForwardSample(t *testing.T) {
 				}
 				wantID[m] = id
 			} else {
-				wantLogits[m] = append([]float32(nil), r.ForwardEmb(seqs[m].emb, seqs[m].pos)...)
+				wantLogits[m] = slices.Clone(r.ForwardEmb(seqs[m].emb, seqs[m].pos))
 			}
 		}
 		logits, ids, err := r.forwardMulti(seqs)
@@ -1643,7 +1648,7 @@ func TestMC3StepBreakdown(t *testing.T) {
 			depths = append(depths, n)
 		}
 	}
-	med := func(xs []float64) float64 { v := append([]float64(nil), xs...); sort.Float64s(v); return v[len(v)/2] }
+	med := func(xs []float64) float64 { v := slices.Clone(xs); slices.Sort(v); return v[len(v)/2] }
 	arms := []struct {
 		name string
 		off  []string
@@ -1705,7 +1710,7 @@ func TestMC3StepWallVsGPU(t *testing.T) {
 		}
 		mc3Fill(t, r, sl, ids)
 	}
-	med := func(xs []float64) float64 { v := append([]float64(nil), xs...); sort.Float64s(v); return v[len(v)/2] }
+	med := func(xs []float64) float64 { v := slices.Clone(xs); slices.Sort(v); return v[len(v)/2] }
 	report := func(name string, wall, gpu []float64) {
 		w, g := med(wall), med(gpu)
 		fmt.Fprintf(os.Stderr, "[mc3-wall] %-24s wall %7.3f ms  GPU %7.3f ms  not-GPU %6.3f ms (%.1f%% of wall)\n", name, w, g, w-g, 100*(w-g)/w)
@@ -1768,7 +1773,7 @@ func TestMC3Verify_sameSlotRowsBitIdentical(t *testing.T) {
 		for l := range r.layers {
 			d := r.layers[l].geom.kvDim
 			o := r.kvHostOff(l, 2) + from*d
-			out = append(out, append([]uint16(nil), r.kc[l].U16s()[o:o+n*d]...), append([]uint16(nil), r.vc[l].U16s()[o:o+n*d]...))
+			out = append(out, slices.Clone(r.kc[l].U16s()[o:o+n*d]), slices.Clone(r.vc[l].U16s()[o:o+n*d]))
 		}
 		return out
 	}
@@ -1790,7 +1795,7 @@ func TestMC3Verify_sameSlotRowsBitIdentical(t *testing.T) {
 		}
 		var ref [][]float32
 		for i, e := range embs {
-			ref = append(ref, append([]float32(nil), r.ForwardEmb(e, c.D+i)...))
+			ref = append(ref, slices.Clone(r.ForwardEmb(e, c.D+i)))
 		}
 		refKV := kv(0, c.D, c.M)
 		seqs := make([]batchSeq, c.M)
@@ -1838,7 +1843,7 @@ func TestMC3Step_promptInRowsBitIdentical(t *testing.T) {
 		for l := range r.layers {
 			d := r.layers[l].geom.kvDim
 			o := r.kvHostOff(l, 2)
-			out = append(out, append([]uint16(nil), r.kc[l].U16s()[o:o+n*d]...), append([]uint16(nil), r.vc[l].U16s()[o:o+n*d]...))
+			out = append(out, slices.Clone(r.kc[l].U16s()[o:o+n*d]), slices.Clone(r.vc[l].U16s()[o:o+n*d]))
 		}
 		return out
 	}
@@ -1852,7 +1857,7 @@ func TestMC3Step_promptInRowsBitIdentical(t *testing.T) {
 		}
 		var ref [][]float32
 		for i, e := range embs {
-			ref = append(ref, append([]float32(nil), r.ForwardEmb(e, i)...))
+			ref = append(ref, slices.Clone(r.ForwardEmb(e, i)))
 		}
 		refKV := kv(0, K)
 		var got [][]float32
@@ -1862,7 +1867,7 @@ func TestMC3Step_promptInRowsBitIdentical(t *testing.T) {
 				seqs = append(seqs, batchSeq{slot: 1, pos: i, emb: embs[i]})
 			}
 			for _, row := range mc3Step(t, r, seqs) {
-				got = append(got, append([]float32(nil), row...))
+				got = append(got, slices.Clone(row))
 			}
 		}
 		gotKV := kv(1, K)
@@ -1897,7 +1902,7 @@ func TestMC3Verify_rowCost(t *testing.T) {
 	_, r := mc3RealResident(t, 2, 4096) // the step needs slot buffers, which a one-slot resident does not keep
 	seed := uint32(13131)
 	rnd := func() int { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return int(seed % 20000) }
-	med := func(xs []float64) float64 { v := append([]float64(nil), xs...); sort.Float64s(v); return v[len(v)/2] }
+	med := func(xs []float64) float64 { v := slices.Clone(xs); slices.Sort(v); return v[len(v)/2] }
 	for _, D := range []int{128, 512, 2048} {
 		ids := make([]int, D)
 		for i := range ids {

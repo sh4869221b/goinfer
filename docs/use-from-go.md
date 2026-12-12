@@ -67,29 +67,30 @@ than the reference tokenizer would produce, and the example says so rather than 
 	}
 ```
 
-**Why `chat.Detect` comes before encoding.** `Model.Generate` is a raw completion primitive: it
+**Why `chat.DetectFor` comes before encoding.** `Model.Generate` is a raw completion primitive: it
 continues whatever token sequence it is given, and it has no idea of chat turns. An instruct
 model was trained on its own template (special tokens around each turn), and fed a bare
-question it tends to repeat itself instead of answering. `chat.Detect` reads the template the
-checkpoint ships and returns a renderer for it. When it does not recognize the template
-(`chat.ErrUnknownTemplate`), the example falls back to the raw prompt. A rendered template
-already carries the model's own beginning-of-sequence marker, so only the fallback asks the
-tokenizer to add one:
+question it tends to repeat itself instead of answering. `chat.DetectFor` reads the template the
+checkpoint ships, returns a renderer for it, and prepares the tokenizer for it, so
+`EncodeSegments` of its `RenderSegments` gives the token ids goinfer's server gives: the
+template's markers become their control tokens, and text in the prompt cannot forge one. (To use
+a template you name, such as `chat.GlmOCR()`, call its `PrepareTokenizer` once instead.) When it
+does not recognize the template (`chat.ErrUnknownTemplate`), the example falls back to the raw
+prompt. A rendered template already carries the model's own beginning-of-sequence marker, so only
+the fallback asks the tokenizer to add one:
 
 ```go
-// buildPrompt renders the checkpoint's own chat template when Detect recognizes it (ErrUnknownTemplate
-// means fall back to the raw prompt) and encodes it. A rendered template already carries the family's
-// own BOS marker (Template.Render's contract, chat/chat.go:Template.Render); addBOS=true would double it on
-// Gemma/Llama-3/Mistral. Only the raw-text fallback needs the tokenizer to
-// prepend one.
+// buildPrompt renders the checkpoint's own chat template when DetectFor recognizes it (ErrUnknownTemplate
+// means fall back to the raw prompt) and encodes it as goinfer's server does: the template's markers as
+// special segments, the prompt as content, so text in the prompt cannot forge a marker. A rendered template
+// already carries the family's own BOS marker (chat/chat.go:Template.Render); addBOS=true would double it on
+// Gemma/Llama-3/Mistral. Only the raw-text fallback needs the tokenizer to prepend one.
 func buildPrompt(tok *tokenizer.Tokenizer, prompt string) ([]int, error) {
-	text := prompt
-	rendered := false
-	if tmpl, terr := chat.Detect(chat.Meta{ChatTemplate: tok.ChatTemplate(), HasToken: tok.Has}); terr == nil {
-		text = tmpl.Render("", []chat.Turn{{Role: "user", Content: prompt}})
-		rendered = true
+	tmpl, err := chat.DetectFor(tok)
+	if err != nil {
+		return tok.Encode(prompt, true)
 	}
-	return tok.Encode(text, !rendered)
+	return tok.EncodeSegments(tmpl.RenderSegments("", []chat.Turn{{Role: "user", Content: prompt}}), false)
 }
 ```
 
@@ -170,8 +171,10 @@ stop markers, which the masker allows only once the document is complete:
 **What is not** is a number's magnitude (JSON Schema's integer has no width, so a `uint8` field
 can be handed 99999 and `json.Unmarshal` returns an error), and that the values are correct. The
 model can still fill in the wrong name. `GrammarFromStruct` refuses a type it cannot describe:
-a recursive type, a struct with no exported fields, and a type with its own `UnmarshalJSON`
-(unless it decodes from a string through `UnmarshalText`, which maps to a string).
+a recursive type, a struct with no exported fields, a string field tagged `,string`, and a type of
+any kind with its own `UnmarshalJSON` (except `time.Time` and `json.RawMessage`, which map to a
+string). A type that decodes through `UnmarshalText` maps to a string, a number or bool field tagged
+`,string` to a string, and an embedded pointer to an unexported struct is skipped.
 
 ## Output shaped like a JSON Schema
 
@@ -198,11 +201,21 @@ The supported subset:
 - a string's `format`, held for `date`, `time`, `date-time`, `uuid`, `ipv4` and `email` (any other
   format is an annotation, so the string stays free);
 - `enum` and `const`;
-- nesting to any depth.
+- `$defs` (or `definitions`) with a `$ref` into the same document, which may be recursive: the
+  grammar follows a recursive reference down to its nesting limit;
+- `type` as a list, and `anyOf` or `oneOf` between alternatives a value's first character tells
+  apart (a string or `null`, a number or a string, an object or `null`);
+- `anyOf` or `oneOf` between objects, with a `discriminator` or without: the keys and values
+  written so far decide which alternatives the object can still be;
+- nesting, to 64 levels.
 
-An object may have up to 64 properties and an enum up to 64 values. A keyword or shape outside
-the subset is an error from `JSONSchema`, so a constraint that could not be enforced is never
-silently dropped. A property-based test in `constrain` checks that every constrained generation
+An object may have up to 64 properties, an enum up to 64 values and a union up to 64
+alternatives. A keyword or shape outside the subset is an error from `JSONSchema`, so a
+constraint that could not be enforced is never silently dropped: `allOf`, `not`, `pattern`,
+`maxLength` and `maximum` are refused, as are a union whose alternatives the grammar cannot tell
+apart (two arrays with different `items`) and a `oneOf` whose alternatives are not shown to
+exclude each other. [`docs/server.md`](server.md), under "What a `json_schema` may contain", has
+the whole list. A property-based test in `constrain` checks that every constrained generation
 validates against its schema.
 
 ## How sure was it: `CaptureConfidence`
@@ -291,7 +304,7 @@ page uses from `decoder`, `tokenizer` and `chat`:
   `decoder.SamplingParams` and `decoder.Generation`;
 - the `tokenizer.Tokenizer` methods used here (`Encode`, `EncodeSegments`, `Decode`,
   `NewStream` and the `Stream`'s `Write` and `Flush`, `TokenText`, `TokenID`, `Has`, `Special`, `ChatTemplate`) and `tokenizer.LoadGGUF`;
-- `chat.Detect`, `chat.Meta`, `chat.ErrUnknownTemplate`, `chat.Template`'s `Render` and
+- `chat.Detect`, `chat.DetectFor`, `chat.Meta`, `chat.ErrUnknownTemplate`, `chat.Template`'s `Render`, `PrepareTokenizer` and
   `RenderSegments`, and the `chat.Turn` and `chat.Stops` types;
 - from `constrain`: `NewMasker`, the `Masker`'s `Process` and `StopWhenComplete`, `TokenBytes`
   and `SchemaFromStruct`.

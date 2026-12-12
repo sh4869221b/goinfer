@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/fitdecide"
-	"github.com/townsendmerino/goinfer/decoder"
 )
 
 // memReadings are the free-VRAM figures a resident build's memory decisions read, in the order the build reads them. Each
@@ -81,13 +80,13 @@ type memPlanRun struct {
 // weights, the planned slack and the recurrent state before the KV fit; the KV pools and the post-pool allocations before the
 // checkpoint; the checkpoint, the grants and the expert slots as each is granted. It returns the decisions and the readings it
 // derived. What the plan does not price (the decode scratch before the KV pools, the driver's own pools) is the model's error.
-func (b *cudaBackend) deriveMemory(m *decoder.Model, p, pool int64) (memPlan, memReadings, error) {
+func (b *cudaBackend) deriveMemory(m residentModel, p, pool int64) (memPlan, memReadings, error) {
 	return b.deriveMemoryAt(m, p, pool, 0)
 }
 
 // deriveMemoryAt is deriveMemory with skew added to every derived reading from the KV fit on: the census derives each line again at
 // the model's error bound either way, to mark the decisions that bound cannot settle.
-func (b *cudaBackend) deriveMemoryAt(m *decoder.Model, p, pool, skew int64) (memPlan, memReadings, error) {
+func (b *cudaBackend) deriveMemoryAt(m residentModel, p, pool, skew int64) (memPlan, memReadings, error) {
 	mp := &memPlanRun{derive: true, pool: pool, skew: skew}
 	// Each reading is marked read where the build would take it, so a site the plan does not reach stays unread.
 	mp.in = memReadings{WeightsOpen: p, Plan: p, Weights: p}
@@ -107,7 +106,7 @@ var errMemPlanned = errors.New("cuda: memory plan")
 // planMemory runs the build's planning on m with the free-VRAM readings in, and returns its memory decisions. It allocates
 // nothing, opens no device and starts no executor. An error is a decline the build makes before any memory decision (a
 // static one, the same as plan-only's).
-func (b *cudaBackend) planMemory(m *decoder.Model, in memReadings) (memPlan, error) {
+func (b *cudaBackend) planMemory(m residentModel, in memReadings) (memPlan, error) {
 	mp := &memPlanRun{in: in}
 	_, _, err := b.buildResidentMode(m, false, mp)
 	if mp.done {
@@ -121,7 +120,7 @@ func (b *cudaBackend) planMemory(m *decoder.Model, in memReadings) (memPlan, err
 
 // weightsCheck is the weights decision at site ("weightsOpen" or "weights") over that site's reading. A refusal ends the
 // plan: it is recorded and errMemPlanned returned.
-func (mp *memPlanRun) weightsCheck(m *decoder.Model, site string, margin int64) error {
+func (mp *memPlanRun) weightsCheck(m residentModel, site string, margin int64) error {
 	if mp.derive { // the figure is derived; the site is read now
 		if site == "weightsOpen" {
 			mp.in.WeightsOpenOK = true
@@ -143,7 +142,7 @@ func (mp *memPlanRun) weightsCheck(m *decoder.Model, site string, margin int64) 
 // finishMemPlan records the plan's context and margin, then takes the setup job's weights check and checkKVFits' decision over
 // the planned layers, windowed as the setup job windows them. The KV pools are priced over the planned geometry; the
 // built layers carry the same KV dimensions, precision and sharing (planLayerGeometry).
-func (r *cudaResident) finishMemPlan(m *decoder.Model, hls []hlayer, planned []cudaLayer, mp *memPlanRun) error {
+func (r *cudaResident) finishMemPlan(m residentModel, hls []hlayer, planned []cudaLayer, mp *memPlanRun) error {
 	mp.out.CtxPlanned, mp.out.Margin, mp.out.ExtraBytes, mp.out.KVSlotsReq = r.ctxPlanned, r.ctxMarginBytes, r.extraBytes, r.kvSlotsReq
 	if e := mp.weightsCheck(m, "weights", r.ctxMargin()); e != nil {
 		return e
@@ -200,8 +199,8 @@ func (r *cudaResident) postAllocPlan(hls []hlayer, mp *memPlanRun) {
 			*v, *ok = left, read
 		}
 	}
-	derived(&in.Ckpt, &in.CkptOK, r.recurrent() && r.recurrentLiveBytes() > 0)
-	if r.recurrent() && r.recurrentLiveBytes() > 0 {
+	derived(&in.Ckpt, &in.CkptOK, r.ckptCovers() && r.recurrentLiveBytes() > 0)
+	if r.ckptCovers() && r.recurrentLiveBytes() > 0 {
 		reserve := r.ckptReserve()
 		if plant("ckpt") {
 			reserve = 0
@@ -272,24 +271,34 @@ func (r *cudaResident) postAllocPlan(hls []hlayer, mp *memPlanRun) {
 var memPlanPlantForTest string
 
 // planSlotGeomFor is the expert cache's geometry from the planned stacks: every layer whose experts the build caches (a routed MoE
-// layer, or Gemma 4's MoE block), and the per-slot strides of the first (perExpertWords over its gate-up and down stacks, as cacheWQ
-// sizes them). As the build's expertSlotGeom, it has no layers when the first one has no per-expert bytes (or there is no expert
-// count); first is that layer's index, or -1 when no layer is cached.
+// layer, or Gemma 4's MoE block), and their per-slot strides (stackSlotWords over the gate-up and down stacks, as the build sizes
+// them), in slotLayerGeom's form: one layer's strides when every layer's agree, else every layer's in one. As the build's
+// expertSlotGeom, it has no layers when the first one has no per-expert bytes (or there is no expert count); first is that layer's
+// index, or -1 when no layer is cached.
 func planSlotGeomFor(hls []hlayer, nE int) (g *slotGeom, first int) {
 	g, first = &slotGeom{}, -1
+	var all []int64
+	uniform := true
 	for l := range hls {
 		if !hls[l].isMoE && !hls[l].g4moe {
 			continue
 		}
+		var st []int64
+		if nE > 0 {
+			guW, guS := stackSlotWords(hls[l].expGU, nE)
+			dnW, dnS := stackSlotWords(hls[l].expDown, nE)
+			st = []int64{int64(guW) * 4, int64(guS) * 2, int64(dnW) * 4, int64(dnS) * 2}
+		}
 		if first < 0 {
 			first = l
-			if nE > 0 {
-				guW, guS := perExpertWords(hls[l].expGU.N, hls[l].expGU.K, nE)
-				dnW, dnS := perExpertWords(hls[l].expDown.N, hls[l].expDown.K, nE)
-				g.strides = []int64{int64(guW) * 4, int64(guS) * 2, int64(dnW) * 4, int64(dnS) * 2}
-			}
+			g.strides = st
 		}
+		uniform = uniform && slices.Equal(st, g.strides)
+		all = append(all, st...)
 		g.n++
+	}
+	if !uniform {
+		g.n, g.strides = 1, all
 	}
 	var per int64
 	for _, s := range g.strides {
@@ -299,6 +308,15 @@ func planSlotGeomFor(hls []hlayer, nE int) (g *slotGeom, first int) {
 		g.n, g.strides = 0, nil
 	}
 	return g, first
+}
+
+// stackSlotWords is one expert's share of a planned stack: uint32 weight words and uint16 group scales (perExpertWords), or a native
+// stack's words of file bytes and no scales.
+func stackSlotWords(h hostW, nE int) (w, s int) {
+	if h.native {
+		return nativePerExpertWords(h, nE), 0
+	}
+	return perExpertWords(h.N, h.K, nE)
 }
 
 // unreadErr is the error a reading's absence stands for.

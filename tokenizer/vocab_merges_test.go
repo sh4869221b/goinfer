@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"testing"
 )
@@ -163,7 +162,7 @@ func TestLoadVocabMerges_refusesOtherClasses(t *testing.T) {
 	}
 }
 
-// The real Qwen3-ASR repo's three files against the tokenizer.json transformers builds from them (written beside them by scripts/pin_qwen3asr_real.py).
+// The real Qwen3-ASR repo's three files against the tokenizer.json transformers builds from them (written beside them by the removed scripts/pin_qwen3asr_real.py, in git history).
 func TestLoadVocabMerges_realQwen3ASR(t *testing.T) {
 	dir := os.Getenv("GOINFER_QWEN3ASR_DIR")
 	if dir == "" {
@@ -190,7 +189,7 @@ func TestLoadVocabMerges_realQwen3ASR(t *testing.T) {
 	for i := 0; i < 151700; i += 77 {
 		ids = append(ids, i)
 	}
-	sort.Ints(ids)
+	slices.Sort(ids)
 	wd, _ := want.Decode(ids)
 	gd, _ := got.Decode(ids)
 	if wd != gd {

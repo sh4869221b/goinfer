@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -104,14 +105,14 @@ func TestGPU_verdictHasThreeStates(t *testing.T) {
 // TOP-LEVEL results only.
 func TestGPU_zeroMatchedTestsIsDetectable(t *testing.T) {
 	empty := newResults()
-	if empty.ranCount() != 0 {
-		t.Fatalf("an empty stream reports %d tests", empty.ranCount())
+	if empty.RanCount() != 0 {
+		t.Fatalf("an empty stream reports %d tests", empty.RanCount())
 	}
 	r := newResults()
-	r.cur = "c"
-	r.add(testEvent{Action: "pass", Package: "p", Test: "TestA"})
-	r.add(testEvent{Action: "pass", Package: "p", Test: "TestA/sub"})
-	if got := r.ranCount(); got != 1 {
+	r.Cur = "c"
+	r.Add(testEvent{Action: "pass", Package: "p", Test: "TestA"})
+	r.Add(testEvent{Action: "pass", Package: "p", Test: "TestA/sub"})
+	if got := r.RanCount(); got != 1 {
 		t.Fatalf("ranCount = %d, want 1 — subtests must not inflate it", got)
 	}
 }
@@ -183,7 +184,7 @@ func TestGPU_vramNoteFiresOnlyOnExactZeroCosine(t *testing.T) {
 	}
 }
 
-// ci_checks.py packs a multi-line step with \n escapes, which the shell expanded via printf '%b'.
+// `repotool ci-checks` packs a multi-line step with \n escapes, which the shell expanded via printf '%b'.
 func TestGPU_unescapeCIMatchesPrintfB(t *testing.T) {
 	got := unescapeCI(`unformatted=$(gofmt -l .)\nif [ -n "$unformatted" ]; then\n  exit 1\nfi`)
 	if strings.Count(got, "\n") != 3 {
@@ -327,8 +328,8 @@ func TestGPUGate_populatedAndUnfilteredCellsAreNotFlagged(t *testing.T) {
 	g := &gpuGate{w: &buf, logDir: t.TempDir()}
 
 	populated := newResults()
-	populated.add(testEvent{Action: "run", Package: "p", Test: "TestSomething"})
-	populated.add(testEvent{Action: "pass", Package: "p", Test: "TestSomething"})
+	populated.Add(testEvent{Action: "run", Package: "p", Test: "TestSomething"})
+	populated.Add(testEvent{Action: "pass", Package: "p", Test: "TestSomething"})
 	g.noteIfEmpty(cell{Name: "real", Run: "TestSomething"}, populated)
 
 	g.noteIfEmpty(cell{Name: "unfiltered", Run: ""}, newResults())
@@ -401,7 +402,7 @@ func TestGPU_isolatedGroupIsDerivedFromTheMarker(t *testing.T) {
 	if len(drain) == 0 {
 		t.Fatal("drain derivation found nothing from the repo root — the scan itself is broken")
 	}
-	for _, want := range []string{"TestPrefillLongPrompt", "TestGemma4_26B_cache_B", "TestSpecPagerInteraction"} {
+	for _, want := range []string{"TestPrefillLongPrompt", "TestGemma4_26B_cache_B"} {
 		if !slices.Contains(iso, want) {
 			t.Errorf("fresh-process group %v is missing %s, which carries the marker", iso, want)
 		}
@@ -493,12 +494,12 @@ func TestGPU_mainTierReconcileFindsMissingAndDoubled(t *testing.T) {
 		r := newResults()
 		for _, n := range tests {
 			k := testKey{Cell: cell, Pkg: "cuda", Test: n}
-			r.order = append(r.order, k)
-			r.final[k] = "pass"
+			r.Order = append(r.Order, k)
+			r.Final[k] = "pass"
 		}
 		sub := testKey{Cell: cell, Pkg: "cuda", Test: "TestAlpha/sub"}
-		r.order = append(r.order, sub)
-		r.final[sub] = "pass"
+		r.Order = append(r.Order, sub)
+		r.Final[sub] = "pass"
 		return r
 	}
 	listed := []string{"TestAlpha", "TestBeta", "TestMiddle", "TestZeta"}
@@ -578,8 +579,14 @@ func TestBuildPTX_towerBaseDoesNotDependOnTheCheckoutDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	headers, _ := filepath.Glob(filepath.Join(src, "*.cuh"))
-	files := append([]string{"build_ptx.sh", "nvrtc_compile.py", "tower_base.cu"}, headers...)
+	files := append([]string{"build_ptx.sh", "tower_base.cu"}, headers...)
 	root := t.TempDir()
+	nvrtcBin := filepath.Join(root, "nvrtc-compile")
+	build := exec.Command("go", "build", "-o", nvrtcBin, "./cmd/nvrtc-compile")
+	build.Dir = src
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build nvrtc-compile: %v\n%s", err, out)
+	}
 	for _, name := range []string{"a", "bb", "ccc", "x/y/z", "goinfer-nvrtc-a", "checkout-with-a-longer-name"} {
 		dir := filepath.Join(root, name, "backend", "cuda")
 		if err := os.MkdirAll(filepath.Join(dir, "testdata"), 0o755); err != nil {
@@ -596,7 +603,7 @@ func TestBuildPTX_towerBaseDoesNotDependOnTheCheckoutDirectory(t *testing.T) {
 		}
 		cmd := exec.Command("./build_ptx.sh", "tower_base")
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "NVRTC_LIB="+ent[0], "CUDA_INC="+ent[1])
+		cmd.Env = append(os.Environ(), "NVRTC_LIB="+ent[0], "CUDA_INC="+ent[1], "NVRTC_COMPILE_BIN="+nvrtcBin)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("build_ptx.sh in %s: %v\n%s", name, err, out)
 		}
@@ -607,5 +614,68 @@ func TestBuildPTX_towerBaseDoesNotDependOnTheCheckoutDirectory(t *testing.T) {
 		if string(got) != string(committed) {
 			t.Errorf("tower_base.ptx built from a checkout in %q differs from the committed file (%d bytes, want %d)", name, len(got), len(committed))
 		}
+	}
+}
+
+// A measurement (testgate.RequireMeasure) skips in every gate cell, so a fresh-process marker on one would make the heavy tier
+// start a process only to skip it, and its ISOLATED-RUN token would never print.
+func TestGPU_noMeasurementTakesAFreshProcess(t *testing.T) {
+	t.Chdir(filepath.Join("..", ".."))
+	measure := markedTests("testgate.RequireMeasure(t)")
+	if len(measure) == 0 {
+		t.Fatal("no test calls testgate.RequireMeasure from the repo root: the scan itself is broken")
+	}
+	for _, n := range isolatedTests() {
+		if slices.Contains(measure, n) {
+			t.Errorf("%s calls testgate.RequireMeasure and carries needsFreshProcess: drop the marker", n)
+		}
+	}
+}
+
+// The verdict block writes the record, with the verdict word, the counts and the tree ids; the heavy skip and a dirty tree are in it.
+func TestGPURecord_theVerdictWritesTheRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		fail         int
+		dirty, heavy bool
+		want         string
+	}{
+		{"pass", 0, false, false, "PASS"},
+		{"fail", 1, false, false, "FAIL"},
+		{"dirty", 0, true, false, "INCONCLUSIVE"},
+		{"heavy skipped still a PASS verdict, flagged", 0, false, true, "PASS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var out bytes.Buffer
+			g := &gpuGate{w: &out, backend: "cuda", commit: "abc", dirty: tc.dirty, heavySkipped: tc.heavy, recordDir: dir, gpuName: "test gpu",
+				expect: []string{"seam"}, emitted: map[string]bool{"seam": true}, pass: 3, fail: tc.fail, ran: 3}
+			g.verdict()
+			ents, _ := os.ReadDir(dir)
+			if len(ents) != 1 {
+				t.Fatalf("%d record files written, want 1 (output: %s)", len(ents), out.String())
+			}
+			b, _ := os.ReadFile(filepath.Join(dir, ents[0].Name()))
+			var r gpuRecord
+			if err := json.Unmarshal(b, &r); err != nil {
+				t.Fatal(err)
+			}
+			if r.Verdict != tc.want || r.Dirty != tc.dirty || r.HeavySkipped != tc.heavy || r.Groups.Pass != 3 || r.Backend != "cuda" || len(r.Commit) != 40 {
+				t.Errorf("record = %+v, want verdict %s dirty %v heavy %v", r, tc.want, tc.dirty, tc.heavy)
+			}
+			if len(r.Trees) != len(gpuQualifyingTrees) {
+				t.Errorf("trees = %v, want an id for each of %v", r.Trees, gpuQualifyingTrees)
+			}
+		})
+	}
+}
+
+// With no record directory the run writes nothing.
+func TestGPURecord_noDirectoryWritesNothing(t *testing.T) {
+	var out bytes.Buffer
+	g := &gpuGate{w: &out, backend: "cuda", expect: []string{"seam"}, emitted: map[string]bool{"seam": true}, pass: 1, ran: 1}
+	g.verdict()
+	if strings.Contains(out.String(), "record:") || strings.Contains(out.String(), "RECORD NOT WRITTEN") {
+		t.Errorf("a run with no record directory mentioned a record: %s", out.String())
 	}
 }

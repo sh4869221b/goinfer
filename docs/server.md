@@ -67,9 +67,10 @@ finished, and loads any complete one; `goinfer-chat cache` prints the same list.
 Each load of a `.gguf` (and of a safetensors directory, by default) writes a `.giw` sidecar beside the model, named with
 the format version (`<model>.<quant>.<target>.v<N>.giw`). A build that reads a newer format writes a new one and never
 opens the old, which stays on disk. `goinfer-chat cache prune-sidecars` lists those older versions under the pull cache
-and the space they hold; `-apply` deletes them with their `.verified` markers, and `-dir <dir>` looks under another
-models directory instead. It never touches this build's version or a newer one, a legacy name without a version (an older
-build still reads it), or a transcode in progress. A sidecar hard-linked to a name that stays is listed as freeing nothing.
+and the space they hold; `-apply` deletes them with their companion files (`.verified`, `.lora.json`, `.wscales`, a
+moved-aside `.replaced-*` copy), and those companions too where their old sidecar is already gone; `-dir <dir>` looks
+under another models directory instead. It never touches this build's version or a newer one, a legacy name without a
+version (an older build still reads it), a transcode in progress, or the companion files of any of them. A sidecar hard-linked to a name that stays is listed as freeing nothing.
 A symlinked `-dir` or cache root is followed. A root that is not a directory, or cannot be read, is an error, not an empty
 list; a directory under it that cannot be read is named, and the run exits 1 because the listing is incomplete. Hard-linked
 stale names count their file once in the total. Run `-apply` while no
@@ -110,6 +111,37 @@ recommends none; …`. With `-log-requests`, a request that took fields from the
 `sampling_from_model=temperature,top_p,top_k`, naming them. `goinfer-chat --batch` applies the same rule, except that an
 explicit flag (`--temp`, `--top-p`, …) wins over the model.
 
+**What a `json_schema` may contain.** The grammar enforces a subset of JSON Schema, on every route that takes a schema
+(`response_format`, `/v1/responses`' `text.format` and `/v1/messages`' `output_config.format`). A keyword or shape outside
+the subset is a 400 that names it, never a constraint dropped in silence:
+
+- **Values:** objects (`properties` and `required`, held to the keys they declare, up to 64 of them), arrays (`items`,
+  `minItems`, `maxItems`), `string`, `number`, `integer`, `boolean`, `null`, `enum` and `const` (up to 64 values),
+  `minimum` for the value 0 only, and a string's `format` for `date`, `time`, `date-time`, `uuid`, `ipv4` and `email`.
+- **References:** `$defs` or `definitions` with a `$ref` into the same document (`#/$defs/Name`), which is how Pydantic
+  writes a nested model. A reference may be recursive (a tree, a linked list): the grammar follows it down to its nesting
+  limit, 64 levels, so a reply nests no deeper than that. Only the recursion is cut there: a schema whose own nesting
+  passes 64 levels is a 400, with a recursive reference in it or without.
+- **Nullable and multi-typed values:** `type` given as a list, and `anyOf` or `oneOf` between alternatives that a value's
+  first character tells apart: a string or `null` (Pydantic's `Optional`), a number or a string, an object or `null`, an
+  array or an enum.
+- **Unions of objects:** `anyOf` or `oneOf` between several objects, with a `discriminator` or without one. The keys and
+  values written so far decide which alternatives the object can still be: `"kind": "circle"` leaves only the
+  alternatives whose `kind` allows it, and the object may close only once one of them has every key it requires.
+
+Still refused:
+
+- `allOf`, `not`, `if`/`then`/`else`, `pattern`, `minLength`/`maxLength`, `maximum` and the other numeric bounds, and
+  `additionalProperties` as anything but `false`;
+- a `$ref` out of the document or to an anchor, and an assertion written beside a `$ref`, `anyOf` or `oneOf` instead of
+  inside it;
+- a union whose alternatives neither a first character nor an object's keys tell apart: two arrays with different `items`
+  or two string formats (unless one takes everything the other does), or objects that give one key two different arrays;
+- a `oneOf` whose alternatives are not shown to exclude each other, by type, by literal, by a required key or by array
+  length. The grammar does not count matches, so the 400 says to make the alternatives exclusive or to write `anyOf`.
+  An object alternative needs its `"type": "object"` for this: with `properties` alone, JSON Schema lets it match every
+  value that is not an object, a sibling's number or `null` included.
+
 **Per-field confidence (`goinfer_confidence`, opt-in).** Add `"goinfer_confidence": true` to a
 `/v1/chat/completions` or `/v1/completions` request that carries `response_format: {"type": "json_schema", …}`,
 and the response gains a top-level `goinfer_confidence` array, one record per reported field. Streaming sends the
@@ -130,8 +162,14 @@ array as one event, `{"id": …, "goinfer_confidence": […]}`, after the finish
 - **Which fields.**
   - Enum, boolean and integer fields are reported, at any depth (`items[2].status`).
   - Number and string fields are not: the labelled set could not grade them yet.
-  - A field whose value the schema forced (a one-option enum) is not reported either; its value says nothing about
-    the model.
+  - A field whose value the schema forced (a `const`, or an enum with one option) is not reported either, as an
+    array's item or anywhere else; its value says nothing about the model.
+  - The property that tells a union's objects apart (its `const` or `enum` in each alternative) is reported over the
+    values still possible when it is written, and `distribution` lists those only. Once the keys before it have left
+    it one value, that value is forced and the field is not reported.
+  - A nullable integer (`anyOf` of an integer and `null`, or `type: ["integer", "null"]`) is reported when the reply
+    holds a number, and the choice against `null` is in its first digit's probability. A nullable enum or boolean is
+    not reported, as an enum that lists `null` is not, and neither is a `null`.
 - **Enum and boolean** fields carry `distribution`, the mass of every legal token summed by the option it spells,
   so a literal split across tokens does not dilute it. `undecided` is the mass that did not yet pick an option.
   **Integer** fields report the lowest probability among their digits.
@@ -194,6 +232,12 @@ the web UI finishes loading, the serving watch takes a new baseline, so swap tha
 not count against serving. `GOINFER_SWAP_GUARD`
 sets the threshold in MB or `off` (`docs/env-vars.md`); `goinfer-chat` has the load-time half only.
 
+**`GET /health` says whether the server is taking work.** Its `status` is `ok` while the generation routes accept
+requests and `halted` while they answer 503 `{"error":"halted",…}`: after an admin halt, which `halted`, `halt_reason`
+and `halt_at` describe, or while the swap guard is tripped, which `swap_guard_tripped` reports. `/health` itself answers
+200 in every state, so a probe reads `status`, not the status code. `GET /admin/status` carries `halted` and
+`swap_guard_tripped` too.
+
 On the OpenAI-compatible routes, **`role: "developer"` is accepted as an alias for
 `role: "system"`**. OpenAI's newer APIs send the system prompt under that role for
 reasoning-class models, and agent harnesses have followed. **Several system messages are all
@@ -239,7 +283,13 @@ expensive — prequant `.giw` maps weights zero-copy for a cheap zoo. With
 model unroutable immediately and frees its device memory once in-flight requests
 finish, returning `200` if that completes within `--unload-drain-wait` (default 5s)
 and `202` otherwise. `--max-queue N` (default 8) bounds each model's queue: a full queue
-returns 429 + Retry-After (no continuous batching).
+returns 429 + Retry-After (no continuous batching). A batch line that finds the queue full waits for space instead.
+Waiting batch lines of one model take freed places oldest first; an interactive request that finds a free place still takes
+it ahead of them. No line waits past its batch's completion window, counted from the batch's creation: OpenAI's
+`completion_window` where it parses as a duration (`"24h"`), otherwise 24 hours, the limit Anthropic documents for a
+message batch. A line still waiting then ends expired: on `/v1/batches` it goes to the error file with code
+`batch_expired` and the batch ends `"expired"`; on `/v1/messages/batches` its result is `{"type": "expired"}` and
+`request_counts.expired` counts it. A line already admitted runs to its end.
 
 **Admin: would this load fit?** `POST /admin/models/fit` takes the load's body (`path`, and `quant` / `lora` when the load
 would name them) and answers what `POST /admin/models/load` would do with it, without loading anything. It resolves the
@@ -272,7 +322,23 @@ loads, so a sidecar that is current by header and does not load is priced here a
 `docs/tasks/parked/task-concurrency-2026-09.md`, 2026-09-26; default 4 by owner decision, and `1` restores strict
 serialization). Each generation runs on its own session KV, so each
 conversation's output is byte-identical to serving it alone, and admission stays FIFO. N is capped by `--kv-sessions`
-(each running generation holds a session). A weight-streaming or vision model always runs one.
+(each running generation holds a session). A vision model always runs one.
+
+**Concurrent generations on a weight-streaming model.** A `--stream-weights` model runs `--max-concurrent` generations
+too, through the dense layer pager and the expert pager in either `--moe-pager` mode, and every reply stays
+byte-identical to serving it alone. The layer pager and `mmap` mode only hint residency on the read-only `.giw` mapping,
+so a page one generation releases faults back with the same bytes for another; `pool` mode holds its lock across each
+generation's expert FFN, so its gain is the rest of the forward running side by side.
+- The cost is memory over `--weight-cache`. A layer or expert one generation releases while another reads it faults back
+  outside the pager's count and stays mapped until it is paged in and released again, so with several generations the
+  layer pager and `mmap` mode can map up to the whole model. `pool` mode's owned buffers stay at the budget whatever N
+  is.
+- Those are clean, file-backed pages of the `.giw`, never more than the file, the most the same `.giw` maps when it is
+  loaded without `--stream-weights`. Neither the load's memory check nor the per-request check counts a `.giw`'s weight
+  pages, streamed or not: they are never swapped, and the kernel can drop them under memory pressure without writing
+  anything. Each generation's KV is one of the `--kv-sessions` sessions the server keeps anyway, and the per-request
+  check already splits its margin among the generations running at once.
+- To hold a streamed model's resident weights to `--weight-cache`, run it with `--max-concurrent 1`.
 
 **`--cpu-batch auto|on|off` (default `auto`) batches those generations' decode tokens** (MC3c step 2, 2026-09-27).
 Concurrent CPU generations of one model join their decode tokens into one batched forward, which reads each weight once
@@ -398,8 +464,11 @@ accepted in the Responses shape (`{"type":"function","name":…,"parameters":…
 (`{"type":"function","function":{…}}`). Tool types this server cannot run (`custom` freeform-grammar tools such as
 Codex's apply_patch, `web_search`, `tool_search`, `namespace`) are left out of the prompt and named in the
 `X-Goinfer-Tools-Dropped` response header; `/v1/chat/completions` does the same. `store` +
-`previous_response_id` continue a conversation from an in-memory ring — by
-construction a prompt-prefix extension, so it rides the warm-KV cache below.
+`previous_response_id` continue a conversation from an in-memory ring. As in OpenAI's API, `instructions` apply
+to the request that sends them: a continuation is prompted with its own `instructions`, never the earlier response's,
+and with none when it sends none. A continuation that sends the same `instructions` as the turn before it is a
+prompt-prefix extension, so it rides the warm-KV cache below; one whose `instructions` differ or are left out differs
+from its first token, and reuses nothing.
 A request with no `max_output_tokens` may write up to a quarter of the context window, at least 1,024 tokens and at
 most 8,192: the output limit `connect` gives an agent. Codex sends no cap of its own. The other routes default to 512.
 
@@ -454,11 +523,17 @@ call is an error (a 500, or an error event on a stream), never prose, and no pro
 - `off`: `GOINFER_TOOL_UNION=0`, where `required` / `any` over several tools is neither constrained nor checked.
 The field is absent for a model whose template takes no tools.
 
-**What the arguments are held to.** The call's form, the tool's name and the argument keys a tool declares are always
-constrained. Within the arguments, a value is held to the type the schema gives it, and what the grammar cannot check is the
-tool's to validate:
+**What the arguments are held to.** Where a call is constrained (a named tool, `required` / `any`, and `auto` from the call
+opener), its form, the tool's name and the argument keys a tool declares always are; an unwrapped call under `auto` is parsed
+and not constrained (below). Within the arguments, a value is held to the type the schema gives it, and what the grammar cannot
+check is the tool's to validate:
 - numeric bounds other than `minimum: 0`, string length and pattern, and similar assertions are not enforced;
-- a value with no type, several types, or a composite keyword (`anyOf`, `oneOf`, `$ref`, …) may be any JSON value;
+- a value with no type, or under a composite keyword the grammar does not follow (`allOf`, `not`, `if`, …), may be any
+  JSON value;
+- a `type` list, `anyOf`, `oneOf` and a `$ref` into the tool's own schema are followed as they are for `response_format`
+  (above), with `oneOf` held as `anyOf`: a parameter declared `["array", "null"]` of strings takes an array of strings or
+  `null`, and nothing else. Where one cannot be followed (a `$ref` out of the schema, alternatives the grammar cannot tell
+  apart, an assertion beside the union), that value may be any JSON value. Until 2026-11 every such value could be;
 - an object that declares no properties may be any object, and one that also allows undeclared keys is held to its declared
   ones.
 
@@ -499,7 +574,11 @@ returned as prose, so an agent got no call at all. An output whose first non-spa
 exactly one of the supplied `tools` and whose arguments are an object is now returned as that one call (the first object only;
 anything else stays prose, and a name you did not supply never becomes a call). This fixes the call's form, not the model's
 choice of tool. Measured in `docs/measurements/tool-call-failure-t0-2026-09-23.md` (0 → 219–236 parsed calls of 300 on the
-0.5B/1.5B; no other output changed).
+0.5B/1.5B; no other output changed). **An unwrapped call's arguments are not held to the tool's schema:** under `auto` the
+constraint starts at the call opener, which such a reply never writes, so the arguments are checked only for being a JSON
+object. A release smoke on 2026-11-28 saw one with a `null` where the schema says a string, on v0.25.0 and on the build that
+became v0.26.0 alike (`docs/measurements/release-v0.26.0/tool-call-smoke/README.md`). Where the arguments must follow the
+schema, name the tool or send `required`.
 
 **A fenced call is accepted on request (`-lenient-tool-calls`, off by default).** Qwen2.5-Coder-7B under opencode (the cold-user run of 2026-10-05) twice wrote its edit call as a fenced
 ```` ```json ```` block, once after a sentence and once as the whole reply, and so made no edit. With the flag, a reply on the `<tool_call>` families is read as one call when exactly one fenced
@@ -624,7 +703,9 @@ schema (`constrain.TemplateFromSchema`, one source with the grammar) and uses it
 
 The template convention: properties in the schema's order, every property shown (optional ones too), nested objects
 nested, `""` for a string, `0` for a number or integer, `false` for a boolean, one example element for an array (so a list of
-line items shows what one looks like). **Type the amounts as numbers.** The model answers a numeric column with a bare
+line items shows what one looks like), a `$ref`'s target in its place (a recursive one is shown once: where it leads back
+into a schema already being written out, the template has `{}`, or `[]` for an array), and for a nullable or union value
+its first alternative that is not `null`. **Type the amounts as numbers.** The model answers a numeric column with a bare
 number whatever the template shows for a string field, and a string grammar forbids a bare number: the only legal tokens
 left are whitespace, so on `"quantity": ""` the measured reply was whitespace until `max_tokens`, with no error
 (`docs/measurements/glm-ocr-o5-2026-10/string_typed_quantity_whitespace_runaway.txt`). With `integer` and `number` fields the
@@ -670,7 +751,7 @@ sessions to disk and restores them on restart.
 
 **GPU-resident models reuse prefixes too, by a different mechanism.** A `-backend
 cuda`/`metal`/`webgpu` resident model has no session cache (the two are mutually
-exclusive) — instead, resident prefix reuse (`decoder/resident_reuse.go`) compares
+exclusive) — instead, resident prefix reuse (`internal/runtime/residency/reuse.go`) compares
 the new prompt's committed token ids directly against the resident KV's own positions
 and prefills only the divergent suffix, reported to the client as
 `prefill_reused_tokens`. Its suffix goes through the same batched prefill path an
@@ -732,7 +813,8 @@ recognised by its tokens, not by who sent it. The design is a private task doc.
   - On an 8 GB card the 7B starts at about 4,980 tokens with 4 slots (1.35× at 4 clients against 2 slots at 8192).
   - The build makes the final trim against real free VRAM, and it logs both steps.
   - An explicit `--ctx` is never shrunk: it keeps that context and the slots that fit beside it.
-- **One slot:** the recurrent families (Gated DeltaNet, Mamba-2, LFM2), and a CUDA load with expert streaming on.
+- **One slot:** a recurrent family on a backend that keeps its state once per layer rather than once per slot (`RecurrentSlots` in
+  `internal/runtime/program/support.go`), and a CUDA load with expert streaming on.
 
 **Decisions (`POST /v1/systemone`).** This is TypeSafe's decisions wire shape: a state and named questions with a
 closed answer set, returning a probability distribution per question. goinfer answers it by **label scoring on the
@@ -932,7 +1014,9 @@ to ignore.**
   `include: ["reasoning.encrypted_content"]`, as Codex does; without that, or when the client drops reasoning items, a
   reply's ids do not ride back. Streamed, the reasoning item closes when the answer starts, so a streamed answer's item
   carries the ids up to the end of the reasoning block only; a call is emitted after the turn ends, so the item before it
-  carries the whole turn.
+  carries the whole turn. A streamed reply with no reasoning and no call gets no carrier-only item: its message opens at the
+  first token, before the turn's ids are complete, and the carrier only ever comes first, so that turn re-tokenizes from its
+  text when echoed.
   When the turn is echoed back, its ids are used **only** if the blob verifies (this server's key id and MAC, this model,
   this namespace) and the ids decode exactly to the turn's text as the template renders it, special tokens on the
   template's special tokens, or differ from it only in formatting the template writes itself: newlines next to the
@@ -955,7 +1039,8 @@ to ignore.**
   pageable pages of a packed-experts file written beside the model, unlinked while mapped and never on tmpfs, instead of a pinned copy.
   It saves that copy's host memory, about 12 GiB on Gemma 4 26B, and is slower by design: measured at 0.82x decode at short context and
   0.75x at 4,096 keys (`docs/measurements/mem10-2026-11/ab-registration.md`). Off by default. The load's memory refusal names it only when the
-  pinned copy is what does not fit (`docs/bigger-than-memory.md`).
+  pinned copy is what does not fit (`docs/bigger-than-memory.md`). An Inkling 2 model loaded from its `.giw` sidecar uploads from the
+  sidecar's own mapping instead and writes no file.
 - **Prefix snapshots in host memory** (`-kv-host-bytes`). A GPU card with one KV slot loses the previous session's prompt the moment
   the next session starts, and a coding agent's sessions share almost all of their first prompt (the system prompt, the tool
   definitions, the environment). After a **cold first prefill of 2,048 ids or more**, a GPU-resident model copies the prompt's full
@@ -987,6 +1072,11 @@ to ignore.**
   through. `GET /v1/models` advertises it in the model's own entry (`fast_model`); the alias is not an entry of its own, so a listing is still one model. A
   model served under the alias's name takes the name. `-log-requests` ends a request that named the alias with ` fast=1`. `connect`
   points Claude Code's small/fast model and opencode's `small_model` at it. A request under the model's own name is unchanged.
+  A request through the alias is also read-only for the KV cache, and so is a request under any name that sends the header
+  `X-Goinfer-KV-Read-Only: 1` (or `true`), for a client that cannot change the model name: it reuses the prefix the cache
+  holds, saves no recurrent checkpoint and no prefix snapshot, and leaves the slot's checkpoint in place when it continues
+  the same conversation; on the CPU, a session that holds only such requests is evicted first. The header changes nothing
+  else: thinking and the output limit stay the request's.
 - **The KV precision a request ran at.** `--kv f32`, `f16` or `i8` is delivered on the path the load resolves to, or the load refuses
   at startup and says why (`docs/kv-precision-matrix.md` has every backend and family; `auto` is the backend's pick). The banner's
   context line prints each cache's precision with the one requested, and `-log-requests` gives every generating request ` kv=<f32|f16|i8|n/a>`,
@@ -1149,6 +1239,14 @@ for one, so it takes a non-standard field:
 - with neither, **no prompt is applied**, which is what sentence-transformers does by default, so an unmodified OpenAI
   client gets the reference model's own output.
 
+A text input may be up to 8,192 tokens, the prompt and `<bos>`/`<eos>` included, or fewer with `--embed-max-tokens`.
+A longer input is a 400, since a silently cut input embeds a different text
+than the one sent, unless the request sends `"truncate": true` (TEI's and Ollama's field): then it is cut to the limit,
+the prompt and the text's first tokens kept, and `usage` counts the tokens embedded; a limit too low to keep any of the
+text after the task prompt is still a 400. In a request mixing text and images, `truncate` cuts the text inputs; an
+image's caption is not cut. The per-input byte cap (1 MiB) still applies before any cut. The other encoders cut at their
+own max length and ignore `truncate`.
+
 **Images.** EmbeddingGemma 2 also embeds images into the same space as text, so text can find images and the other
 way round. An `input` element may be an image, in either of two shapes, mixed freely with plain strings in one
 request (one vector per element, in order):
@@ -1203,7 +1301,10 @@ must agree with the CPU's to cosine 0.995 and relative L2 0.10 (the bars the res
 resident is dropped and it continues on the CPU path**, with the reason on its decode path and one `WARN: self-test:` line; nothing crashes. A checkpoint that cannot go resident on that backend at that quant (Phi-3 on CUDA, a
 MoE at int8 on CUDA) is named in the result and counts as unchecked, never as passed. **Cost: about 0.9 s once per process and quant** on an RTX 2070 SUPER (0.6 s of it the 264-position Qwen3.5 fixture), and about 1.8 s
 when `check --hardware` runs it cold, because the device context is then created for it; the first figure is far over the 5 ms the plan hoped for, and `-no-selftest` skips it. On that card the margins are cosine 0.9994
-and relative L2 0.035 (int4), and 0.9999 and 0.017 (int8int8): the report prints the observed worst figures beside the bars. **CUDA, WebGPU and Metal are covered.** On Metal the same four checkpoints take about 0.5 s at int4 and 0.2 s at int8int8 once per process and quant (about 1.4 s cold in `check --hardware`), with margins on an
+and relative L2 0.035 (int4), and 0.9999 and 0.017 (int8int8): the report prints the observed worst figures beside the bars. **CUDA, WebGPU and Metal are covered,
+up to the fixtures' length.** The longest fixture prompt is 264 positions, and CUDA's fast prefill starts at a prompt of 512, so the kernels a prompt that long
+takes (the fused attention, and the tensor-core GEMMs `gemm_w4a8_mma` and, on compute capability 8.0 and newer, `gemm_w4a8_tc80`) are not checked at start;
+`gemm_w4a8_tc80` has never run on a machine of this project's (`docs/hardware-matrix.md`). On Metal the same four checkpoints take about 0.5 s at int4 and 0.2 s at int8int8 once per process and quant (about 1.4 s cold in `check --hardware`), with margins on an
 M1 Pro of cosine 0.99937 and relative L2 0.0358 (int4, all four checkpoints) and 0.99971 and 0.0243 (int8int8). At int8int8 Metal re-quantizes the two Qwen3.5 hybrids to int4 (it has no native int8 path
 for DeltaNet), so those two are named as re-quantized and not compared: judging an int4 resident against the CPU at int8int8 would decline a healthy Mac. int4mix is not probed (it is GGUF-only and the
 checkpoints are not). **Those bars were measured on that one Mac**; other Apple GPUs (M2, M3, M4) are held to them unmeasured, with the same risk of a false decline as below. On WebGPU the same four checkpoints take 1.2-1.4 s once per process and quant,
@@ -1211,6 +1312,11 @@ with margins on an RTX 2070 SUPER over Vulkan of cosine 0.99988 and relative L2 
 on that one adapter.** A Metal-backed adapter was measured too, on the same M1 Pro through wgpu's Metal backend, with the same figures to the digits shown, all four checkpoints at both quants. AMD, Intel and DirectX 12 adapters are held to them unmeasured, so a healthy one near the bar could be declined to the CPU path (the WARN line and `/health` say so, and
 `-no-selftest` skips it). A **software adapter** (lavapipe, llvmpipe, SwiftShader) is not probed at all and is reported as skipped with that reason, since its limits and math are not a GPU's. `check --hardware`
 also prints the WebGPU adapter's name, vendor, graphics API, adapter type, limits and whether the integer dot-product builtin compiles; WebGPU does not expose VRAM or the driver version, and the report says so.
+
+**A q4k load is probed with its own fixture**, a tiny synthetic Q4_K llama GGUF built into the binary (about 0.65 MB),
+against the same bars; a disagreement drops that model's resident like any other quant's. Where any probe compares
+nothing (no fixture can go resident on that backend at that quant), one `WARN: self-test:` line at load says the
+kernels are unverified.
 
 `goinfer-serve check --hardware` and `goinfer-chat check --hardware` print the block a hardware bug report needs and exit, with no server involved: the build, OS and kernel, the CPU model and thread count, which CPU kernel tiers the
 CPU supports against which are in use (and any a build tag forced off), host memory, the backends linked into the binary with each one's device facts (the CUDA build prints the device name, compute capability and whether

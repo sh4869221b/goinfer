@@ -3,7 +3,7 @@ package loadflags
 import (
 	"flag"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 
@@ -29,7 +29,7 @@ func TestRegister_chatAndServeGetTheSameFlags(t *testing.T) {
 	serve, _ := parse(t, Serve)
 	names := func(fs *flag.FlagSet) (out []string) {
 		fs.VisitAll(func(f *flag.Flag) { out = append(out, f.Name+"="+f.DefValue) })
-		sort.Strings(out)
+		slices.Sort(out)
 		return out
 	}
 	if c, s := strings.Join(names(chat), " "), strings.Join(names(serve), " "); c != s {
@@ -67,9 +67,12 @@ func TestOptions_everyFlagReachesOptions(t *testing.T) {
 		"weight-cache":         {"--weight-cache=2.5", func(o decoder.Options, _ *Flags) bool { return o.WeightCacheBytes == 2_500_000_000 }},
 		"moe-cache-experts":    {"--moe-cache-experts", func(o decoder.Options, _ *Flags) bool { return o.MoECacheExperts }},
 		"moe-experts-unpinned": {"--moe-experts-unpinned", func(o decoder.Options, _ *Flags) bool { return o.MoEExpertsUnpinned }},
+		"moe-cpu-misses":       {"--moe-cpu-misses", func(o decoder.Options, _ *Flags) bool { return o.MoECPUMisses }},
 		"moe-cache-slots":      {"--moe-cache-slots=7", func(o decoder.Options, _ *Flags) bool { return o.MoECacheSlots == 7 }},
-		"moe-pager":            {"--moe-pager=" + otherPager(), func(o decoder.Options, _ *Flags) bool { return o.MoEPager == otherPager() }},
-		"accept-slow":          {"--accept-slow", func(o decoder.Options, _ *Flags) bool { return o.AcceptSlowMoE }},
+		// Default is true: the row probes the opt-out.
+		"native-experts": {"--native-experts=false", func(o decoder.Options, _ *Flags) bool { return !o.NativeExperts && !o.NativeExpertsDefault }},
+		"moe-pager":      {"--moe-pager=" + otherPager(), func(o decoder.Options, _ *Flags) bool { return o.MoEPager == otherPager() }},
+		"accept-slow":    {"--accept-slow", func(o decoder.Options, _ *Flags) bool { return o.AcceptSlowMoE }},
 		// Default is true: the row must probe the opt-out, not the (now-default) bare flag, or the "default does NOT look like
 		// the non-default value" check below is vacuous.
 		"embed-int4": {"--embed-int4=false", func(o decoder.Options, _ *Flags) bool { return !o.EmbedInt4 }},
@@ -85,6 +88,8 @@ func TestOptions_everyFlagReachesOptions(t *testing.T) {
 		"recurrent-step":       {"--recurrent-step", func(o decoder.Options, _ *Flags) bool { return o.ResidentRecurrentStep }},
 		"gemma4-step":          {"--gemma4-step", func(o decoder.Options, _ *Flags) bool { return o.ResidentGemma4Step }},
 		"flash-decode-softcap": {"--flash-decode-softcap", func(o decoder.Options, _ *Flags) bool { return o.FlashDecodeSoftcap }},
+		// Default is on (as the caller's default): the row probes the opt-out.
+		"flash-decode-hd96": {"--flash-decode-hd96=false", func(o decoder.Options, _ *Flags) bool { return !o.FlashDecodeHD96 }},
 		// Not a decoder option: modelload.Request.DirectLoad reads it.
 		"direct-load": {"--direct-load", func(_ decoder.Options, f *Flags) bool { return f.DirectLoad }},
 	}

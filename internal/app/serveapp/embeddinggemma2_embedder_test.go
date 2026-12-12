@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -20,12 +22,7 @@ type taskStub struct {
 }
 
 func (e taskStub) PromptNames() []string {
-	var n []string
-	for k := range e.prompts {
-		n = append(n, k)
-	}
-	sort.Strings(n)
-	return n
+	return slices.Sorted(maps.Keys(e.prompts))
 }
 
 func (e taskStub) PromptText(name string) (string, error) {
@@ -45,13 +42,64 @@ func (e taskStub) EncodeTasks(texts []string, prompt string) ([][]float32, []int
 	return vecs, counts, nil
 }
 
+// truncStub is a taskStub that can cut: it records whether the handler asked it to.
+type truncStub struct {
+	taskStub
+	truncated *bool
+}
+
+func (e truncStub) EncodeTasksTruncated(texts []string, prompt string) ([][]float32, []int, error) {
+	*e.truncated = true
+	return e.EncodeTasks(texts, prompt)
+}
+
+// TestEmbeddings_truncate: "truncate": true goes to an embedder that can cut, and only then; an embedder that can't
+// takes the request as before (it cuts at its own max length already).
+func TestEmbeddings_truncate(t *testing.T) {
+	for _, c := range []struct {
+		body string
+		want bool
+	}{
+		{`{"input":"a"}`, false},
+		{`{"input":"a","truncate":false}`, false},
+		{`{"input":"a","truncate":true,"input_type":"document"}`, true},
+	} {
+		s, last := newTaskTestServer()
+		cut := new(bool)
+		s.embed = truncStub{taskStub: s.embed.(taskStub), truncated: cut}
+		if rr := postEmbed(t, s, c.body); rr.Code != 200 {
+			t.Fatalf("%s: status %d: %s", c.body, rr.Code, rr.Body.String())
+		}
+		if *cut != c.want {
+			t.Errorf("%s: truncated %v, want %v", c.body, *cut, c.want)
+		}
+		if *last == "<not called>" {
+			t.Errorf("%s: never encoded", c.body)
+		}
+	}
+	s, last := newTaskTestServer()
+	if rr := postEmbed(t, s, `{"input":"a","truncate":true}`); rr.Code != 200 || *last == "<not called>" {
+		t.Errorf("truncate on an embedder that can't cut: status %d", rr.Code)
+	}
+}
+
+// TestLoadEncoder_maxTokensOnlyForEG2: -embed-max-tokens on a model with no token limit setting fails at startup
+// rather than being ignored.
+func TestLoadEncoder_maxTokensOnlyForEG2(t *testing.T) {
+	var s server
+	err := s.loadEncoder(config{embedPath: t.TempDir(), embedMaxTokens: 513})
+	if err == nil || !strings.Contains(err.Error(), "-embed-max-tokens") {
+		t.Errorf("loadEncoder: %v, want a refusal naming -embed-max-tokens", err)
+	}
+}
+
 func newTaskTestServer() (*server, *string) {
 	last := new(string)
 	*last = "<not called>"
 	enc := taskStub{dim: 8, last: last, prompts: map[string]string{
 		"query": "task: search result | query: ", "document": "title: none | text: ", "STS": "task: sentence similarity | query: ",
 	}}
-	return &server{embed: enc, embedDim: 8, embedID: "eg2", embedWidths: []int{8, 4, 2}}, last
+	return &server{embedService: embedService{embed: enc, embedDim: 8, embedID: "eg2", embedWidths: []int{8, 4, 2}}}, last
 }
 
 // TestEmbeddings_taskPromptChoice is Gate 3's prompt rule ( owner
@@ -204,5 +252,87 @@ func TestChooseEG2Device(t *testing.T) {
 	}
 	if _, err := chooseEG2Device(s, "cuda", true); err == nil {
 		t.Error("cuda under -require-backend did not refuse")
+	}
+}
+
+// TestEmbedFlagsErr: -embed-max-tokens is refused without -embed-model and out of range. Through newServer, the refusal comes
+// before anything loads: with a model and an embedding model that do not exist, the flag's error is still the one returned.
+func TestEmbedFlagsErr(t *testing.T) {
+	for _, c := range []struct {
+		cfg  config
+		want string
+	}{
+		{config{}, ""},
+		{config{embedPath: "m", embedMaxTokens: 513}, ""},
+		{config{embedMaxTokens: 513}, "needs -embed-model"},
+		{config{embedPath: "m", embedMaxTokens: 2}, "3 to 8192"},
+		{config{embedPath: "m", embedMaxTokens: 8193}, "3 to 8192"},
+	} {
+		err := embedFlagsErr(c.cfg)
+		if (c.want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%+v: %v, want %q", c.cfg, err, c.want)
+		}
+	}
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, c := range []struct {
+		cfg  config
+		want string
+	}{
+		{config{models: modelFlag{{name: "m", path: missing}}, embedMaxTokens: 513}, "needs -embed-model"},
+		{config{models: modelFlag{{name: "m", path: missing}}, embedPath: missing, embedMaxTokens: 2}, "3 to 8192"},
+	} {
+		if _, err := newServer(c.cfg); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("newServer, -embed-max-tokens %d with nothing to load: %v, want the flag's refusal %q", c.cfg.embedMaxTokens, err, c.want)
+		}
+	}
+}
+
+// limitStub is a task embedder with a token limit, as EmbeddingGemma 2 has: an input over it is refused, or cut when asked, and
+// each input counts as the tokens embedded.
+type limitStub struct{ taskStub }
+
+const limitStubMax = 5
+
+func (e limitStub) EncodeTasks(texts []string, prompt string) ([][]float32, []int, error) {
+	vecs, counts, _ := e.taskStub.EncodeTasks(texts, prompt)
+	for i, t := range texts {
+		if len(t) > limitStubMax {
+			return nil, nil, fmt.Errorf("input %d: input is %d tokens, over this encoder's %d-token limit", i, len(t), limitStubMax)
+		}
+		counts[i] = len(t)
+	}
+	return vecs, counts, nil
+}
+
+func (e limitStub) EncodeTasksTruncated(texts []string, prompt string) ([][]float32, []int, error) {
+	vecs, counts, _ := e.taskStub.EncodeTasks(texts, prompt)
+	for i, t := range texts {
+		counts[i] = min(len(t), limitStubMax)
+	}
+	return vecs, counts, nil
+}
+
+// TestEmbeddings_truncateStatusAndUsage: over the limit, a request without truncate is a 400 naming the limit; with it, a 200
+// whose usage counts the tokens embedded, not the tokens sent.
+func TestEmbeddings_truncateStatusAndUsage(t *testing.T) {
+	s, _ := newTaskTestServer()
+	s.embed = limitStub{s.embed.(taskStub)}
+	if rr := postEmbed(t, s, `{"input":["abcdefghij"],"input_type":"document"}`); rr.Code != 400 || !strings.Contains(rr.Body.String(), "5-token limit") {
+		t.Errorf("over the limit: status %d: %s", rr.Code, rr.Body.String())
+	}
+	rr := postEmbed(t, s, `{"input":["abcdefghij","abc"],"input_type":"document","truncate":true}`)
+	if rr.Code != 200 {
+		t.Fatalf("truncate: status %d: %s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		Usage struct {
+			Prompt int `json:"prompt_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Usage.Prompt != limitStubMax+3 {
+		t.Errorf("usage %d tokens, want %d (the cut input's %d and the other's 3)", resp.Usage.Prompt, limitStubMax+3, limitStubMax)
 	}
 }

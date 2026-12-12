@@ -43,13 +43,13 @@ func TestQwen3_5_textParity(t *testing.T) {
 func qwen35TextParity(t *testing.T, ckpt, golden, wantArch string, wantMoE bool) {
 	raw, err := os.ReadFile(golden)
 	if errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no golden — run scripts/pin_qwen3_5_forward.py")
+		t.Fatalf("no golden at %s: it is committed; run GOWORK=off go generate -run refforward ./decoder/", golden)
 	}
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(ckpt, "model.safetensors")); errors.Is(err, fs.ErrNotExist) {
-		t.Skipf("no checkpoint at %s — run scripts/pin_qwen3_5_forward.py", ckpt)
+		t.Fatalf("no checkpoint at %s: restore the committed fixture (refforward's docs/anchors.md names its pin script)", ckpt)
 	}
 	var g struct {
 		PromptIDs       []int     `json:"prompt_ids"`
@@ -68,7 +68,7 @@ func qwen35TextParity(t *testing.T, ckpt, golden, wantArch string, wantMoE bool)
 	}
 	defer m.Close()
 
-	a := m.w.arch
+	a := m.w.Arch
 	if a.Name != wantArch {
 		t.Fatalf("arch = %q, want %q", a.Name, wantArch)
 	}
@@ -77,13 +77,13 @@ func qwen35TextParity(t *testing.T, ckpt, golden, wantArch string, wantMoE bool)
 		// loads and generates — just not this one's numbers.
 		t.Fatalf("arch.MoE != nil is %v, want %v — the wrong adapter ran for %s", a.MoE != nil, wantMoE, ckpt)
 	}
-	if a.qwen35 == nil {
+	if a.Qwen35 == nil {
 		t.Fatal("arch.qwen35 is nil — the DeltaNet geometry must be carried, dense or not")
 	}
 	// Both mixers must be present, or the gate covers half the model.
 	lin, full := 0, 0
 	for i := range a.NumLayers {
-		if a.isLinearLayer(i) {
+		if a.IsLinearLayer(i) {
 			lin++
 		} else {
 			full++

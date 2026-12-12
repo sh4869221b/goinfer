@@ -528,26 +528,30 @@ end of this entry.** As filed:
   - **Owed, on a GPU box, after merge:** one real f32 checkpoint's anonymous and file-backed resident memory, against its bundle size.
 
 **B28 · the peer harness cannot yet run Gemma 2: G2-P (OP1) waits for it, on both backends** — filed 2026-10-16 (owner, from OP1 on
-CUDA). **Not started; not blocking** the CUDA or Metal softcap declarations, which rest on G2-K, G2-D and G2-L
-(docs/completed/task-forward-architecture-2026-10.md §4.6a).
+CUDA). **UNBLOCKED 2026-12-09 for the arms G2-P decides on** (owner): the harness has a `gemma2-2b` key and calibrated prompts, so
+goinfer GPU against goinfer CPU runs today; only the read against Ollama still needs the import below. Not started; not blocking the
+CUDA or Metal softcap declarations, which rest on G2-K, G2-D and G2-L (docs/completed/task-forward-architecture-2026-10.md §4.6a).
 
 G2-P is OP1's peer cell: Gemma 2 decoded by goinfer on the GPU, by goinfer on the CPU (the do-nothing arm) and by Ollama, depth 128
-and 2048, `scripts/bench_peer.py`, same-session interleaved. The harness cannot run it today, on either backend:
-- **No model key.** `MODELS` in `scripts/bench_peer.py` has no `gemma2-2b`, with the GGUF Ollama ships as `gemma2:2b` loaded by both
-  engines and `scripts/gguf_same_weights.py` reporting every tensor identical.
-- **No calibrated prompts.** `scripts/bench_prompts_calibrate.py` has not produced Gemma 2's prompts, so a depth cell's token count
-  is not what it says.
-- **No Ollama import** of that GGUF under a name the harness can ask for.
-- **Needs, when it starts:** the three above on nobara and on the Mac, then one timed run per box under the timing lock, to the
+and 2048, `go run ./cmd/repotool bench-peer`, same-session interleaved. The harness cannot run it today, on either backend:
+- **Model key: DONE 2026-11-15.** `MODELS` in the peer harness had no `gemma2-2b`, with the GGUF Ollama ships as `gemma2:2b` loaded by both
+  engines and `go run ./cmd/repotool gguf-same-weights` reporting every tensor identical. (A `gemma2-2b` key on a Q8_0 GGUF was
+  added 2026-11-15 for OP1-o2: `cmd/repotool/bench_peer_config.go:bpDefaultModels`.)
+- **Calibrated prompts: DONE 2026-11-15.** `go run ./cmd/repotool bench-prompts-calibrate` had not produced Gemma 2's prompts, so a depth cell's token count
+  is not what it says. (`scripts/prompts.json` has `gemma2-2b` depth-128 and depth-2048 prompts since 2026-11-15.)
+- **Open: no Ollama import** of that GGUF under a name the harness can ask for (the key's Ollama tag is `g22b-none`, no
+  counterpart), and the key's Q8_0 file is not the GGUF Ollama ships as `gemma2:2b`, so the same-weights check is owed with it. Only
+  the read against Ollama needs this.
+- **Needs, when it starts:** the model file and prompts on nobara and on the Mac (the Ollama import too, for the read), then one timed run per box under the timing lock, to the
   registration in §4.6 (G2-P: ship at 1.02x or more against our CPU at both depths, a read against Ollama). The depth-2048 cell
   on CUDA runs the exact split-KV lane, because flash-decode is kept off a capped layer.
 **B41 · One available-memory reading that counts reclaimable memory as free, in the fit guard and every start check** — filed 2026-10-21
 (owner: "seems like reclaimable should count as free or we'll never be able to run anything that isn't tiny.  people use their machines in
 real live", 11:35 PT). **DONE, merged 2026-10-21** on Francis's yes after gate 1a under amendment A5. macOS: free + file-backed +
 purgeable pages, read through `host_statistics64` without cgo, each speculative page counted once (A5: `host_statistics64`'s free and
-external counts both hold them); Linux keeps `MemAvailable`. The fit guard, `scripts/night.py` and the job scripts (with
-`scripts/bench_peer.py`'s heavy-load void) read one number, through `cmd/hostmem`; the Metal guard also caps at
-`recommendedMaxWorkingSetSize`. (The void rule later dropped the 2 GB margin and the reclaimable term, 2026-11-08, Francis: `scripts/void_rule.py`, `docs/measurements/noise-registry.md` §8.) The swap guards are unchanged. Gates, amendments
+external counts both hold them); Linux keeps `MemAvailable`. The fit guard, `go run ./cmd/repotool night` and the job scripts (with
+the peer harness's heavy-load void) read one number, through `cmd/hostmem`; the Metal guard also caps at
+`recommendedMaxWorkingSetSize`. (The void rule later dropped the 2 GB margin and the reclaimable term, 2026-11-08, Francis: `cmd/repotool/void_rule.go`, `docs/measurements/noise-registry.md` §8.) The swap guards are unchanged. Gates, amendments
 A1 to A5 and the readings: `docs/measurements/hostmem-available-2026-10/README.md`. **Candidate, not built:** serve could watch the kernel's pressure level
 (`kern.memorystatus_vm_pressure_level`) while serving, and decline new work or say so at warning and critical.
 
@@ -563,7 +567,7 @@ used, and the next 9B job's start check read 8.13 GB against an 8.7 GB need unti
     `MAP_PRIVATE` elsewhere), and the host weights alias it: int8 and int4 codes and their scales are views into the mapping, not copies.
     The first load reads every page for the CRC pass unless `decoder/giwverify.go:giwVerified` finds the file's marker.
   - **CUDA and WebGPU copy the weights to the device** (`backend/cuda/pack_stream.go:cudaResident.streamW`, in row blocks through a staging
-    buffer; `backend/webgpu/residency.go:webgpuBackend.BuildResident`), and keep the host weights afterwards: `decoder/model.go:Model.tryClaimResident`
+    buffer; `backend/webgpu/residency.go:webgpuBackend.BuildResident`), and keep the host weights afterwards: `decoder/resident_prefill_seed.go:Model.tryClaimResident`
     falls back to the CPU path when the resident is busy, and CUDA gathers token embeddings on the host. Nothing drops or advises the pages
     after the upload.
   - **Metal aliases most of a `.giw` model:** `backend/metal/alias.go:weightAlias.windowOn` builds no-copy buffers over `Model.MmapAliasWindow`
@@ -610,8 +614,8 @@ used, and the next 9B job's start check read 8.13 GB against an 8.7 GB need unti
 - **The build, if funded:** (1) a store path that quantizes per position and head with a scale, and a `_kv8` twin of every kernel that reads KV (`attn_fused`, `decode_fa`, `decode_splitkv`, the batched and row-batched prefill attention, the rope and KV-store kernels, the image paths), on the `KV_T` and `kvtype.cuh` machinery the f16 build added; (2) the Go side: buffers and scales, `cudaKVBytes` and the fit plan and banner, windowed KV and its rollback, KV7 snapshots and prefix reuse, declines for speculative decode and a drafter; (3) tests: bit-exact kernel identity on int8-representable inputs, the attention-digest census entries, the f16 gate's two cells (7B at K=8000, 1.5B at K=3900) plus a long-context cell, at night; a paired served speed check at night.
 - **Size:** L: about a week of focused work plus two gate nights. The f16 build took two to three days to a flipped default; int8 is larger for the scales, the windowed layout and the snapshots. Scope v1 to the families f16 covers, as f16 did.
 - **Do first, no build:** at f16 the card admits about 20k, so `-ctx 20480` (or the plan's stated maximum) is an option, but **not yet**: tack keeps 16,384 until its C6 series and bundle night finish, because its baseline and every comparison are at 16k; a context change mid-series would break them. After that it is an option; the server's own plan, read on a quiet card, gives the exact ceiling.
-**B38 · An always-on queue runner on both boxes: `night.py serve`, a launchd agent on the Mac and a systemd user service on nobara** — filed
-2026-10-20 (owner's yes, as scoped). **Built** (Mac session; tooling, pushed on green): `night.py serve`, `pause`, `resume`, `update-runner`,
+**B38 · An always-on queue runner on both boxes: `repotool night serve`, a launchd agent on the Mac and a systemd user service on nobara** — filed
+2026-10-20 (owner's yes, as scoped). **Built** (Mac session; tooling, pushed on green): `repotool night serve`, `pause`, `resume`, `update-runner`,
 `status --json`, `add --not-before / --retry-until / --fit-need-gb`, and `scripts/install-night-agent.sh`. **Installed on both boxes
 2026-10-20:** nobara's systemd user service and, on Francis's word, the Mac's launchd agent, each running from its `~/goinfer-runner`
 checkout. The M1 cell is re-queued night-only with its exit 75 on a fit refusal.
@@ -623,33 +627,33 @@ checkout. The M1 cell is re-queued night-only with its exit 75 on a fit refusal.
 - **Added 2026-10-20 (owner's yes):** a night-only job whose night ends without a start moves to the next night, its `--retry-until`
   shifted with it and its retry count cleared, and the morning SUMMARY.md lists it with its last reason to wait. `status --json` gains
   `phase` (idle, settling, running); while the runner holds the lock before a job it reads busy: `idle` false, `running` the job.
-- **Why:** both boxes run the queue only when someone types `night.py start`. On 2026-10-19 three queued jobs (B35's CUDA test twice, the M1
+- **Why:** both boxes run the queue only when someone types `repotool night start`. On 2026-10-19 three queued jobs (B35's CUDA test twice, the M1
   cell) sat unrun because nobody started a runner, and day jobs waited on a session to relay them.
-- **The mode:** `night.py serve` is a long-lived loop over the same queue. Each job runs as `_run` runs one today: same log, timing lock,
+- **The mode:** `repotool night serve` is a long-lived loop over the same queue. Each job runs as `_run` runs one today: same log, timing lock,
   failure markers and summary. Between jobs it holds no lock, so the day tools run as usual.
 - **When a job starts,** all of these hold:
   - the timing lock has been free for a settle period, and the runner takes the lock **before** settling (closing the 2026-10-19 gap where
     tack started a run between a job and its settle);
   - its `--not-before HH:MM` hour has passed (night-only jobs), and its estimate still ends before the morning deadline (06:30);
-  - the box is not under heavy load by the void rule (`scripts/void_rule.py`; changed 2026-11-08), for every job: load at most half the cores and
+  - the box is not under heavy load by the void rule (`cmd/repotool/void_rule.go`; changed 2026-11-08), for every job: load at most half the cores and
     available memory at least the job's declared fit need, with no margin (`--fit-need-gb`; 0 skips the memory clause). The four readings at the job's start and
     end are in its record, with the swap growth between them as information only: the cell is the unit of the swap void, so a job that voided a
     cell and re-ran it in place is not failed here; the runner's own per-cell void is the verdict.
 - **Retry:** a job whose own fit check refuses exits 75 (EX_TEMPFAIL). The runner re-queues it after a backoff (about 15 minutes) and records
   it VOID-refused only once `--retry-until HH:MM` passes. Any other non-zero exit is FAILED, as today.
-- **Status:** `night.py status` says idle or busy: "idle, N queued, next eligible at T" or "running <job>". tack's launcher waits for "no
+- **Status:** `repotool night status` says idle or busy: "idle, N queued, next eligible at T" or "running <job>". tack's launcher waits for "no
   job running and the lock free", not for "no runner going", which an always-on runner always is.
 - **Install:**
   - `scripts/install-night-agent.sh` writes `~/Library/LaunchAgents/com.goinfer.night.plist` (RunAtLoad, KeepAlive) or
     `~/.config/systemd/user/goinfer-night.service`, checked with `plutil -lint` / `systemd-analyze verify`;
-  - the runner runs from its own worktree pinned to `origin/main`, which `night.py update-runner` moves between jobs, never from a shared
+  - the runner runs from its own worktree pinned to `origin/main`, which `repotool night update-runner` moves between jobs, never from a shared
     checkout another session switches;
-  - `night.py pause` / `resume` stop and restart new starts; `stop` / `stop --now` keep their meanings.
+  - `repotool night pause` / `resume` stop and restart new starts; `stop` / `stop --now` keep their meanings.
 - **Sleep:** caffeinate (systemd-inhibit on nobara) is held while a job runs and, for night-only jobs, from the earliest `--not-before`
   until they finish, on AC only; a lid-closed sleep is reported in the summary.
 - **Rule changes with it:** CLAUDE.md "Run budget" (the agent runs jobs as their gates allow; the owner pauses it), the night-start skill,
   noise-registry §8's queue line, and the M1 cell's script (exit 75 on a fit refusal).
-- **Gate:** tier 0 in `scripts/test_night.py` with a fake clock and lock: each start condition, the exit-75 re-queue and its limit, an idle
+- **Gate:** tier 0 in `cmd/repotool/night_test.go` with a fake clock and lock: each start condition, the exit-75 re-queue and its limit, an idle
   runner holding no lock, settle under the lock, idle-versus-busy status; a plant per rule; the plist and unit linted.
 
 **B37 · The in-process real-model harnesses load with `decoder.Options` that are not serve's, so their expert cache and KV plan differ from the server's at the same flags** — filed 2026-10-19 (owner, from the Mellum2.1 16k reading). **DONE: merged 2026-10-19 as #109 (`504da5ab`; the build is `4e8610ee`).** `serveOptions` and `loadLikeServe` (`backend/cuda/serve_options_test.go`) build serve's options for the same flags and VOID a load whose memory-moving fields differ; the Mellum2.1 moe-rows harness, `prefill_decomp`, `prefill_longprompt`, `p20_expert_locality` and the 26B in `prefill_moe` load through them. Gate (a) passed: the harness planned 53 expert slots, the server's figure (26 before); (b) and (c) are `TestServeOptions_carryServesDefaults` and `TestServeOptions_guardVoidsTheB37HarnessOptions` (the plant). Not moved: `gptoss_real20b_test.go` (a parity gate, not timed) and the KV-policy readings still write their own options. The scoping below is the record.
@@ -1054,11 +1058,11 @@ aikit's zero-Python campaign found this script in `aikit/scripts/`, but it is go
 single-file safetensors checkpoint into N shards + `model.safetensors.index.json`, and
 `decoder/sharded_test.go` (`const gemmaShardedDir = "../testdata/gemma-3-270m-sharded"`) consumes its
 output. It references `decoder.LoadWeights`, which only exists here — a leftover from the aikit/goinfer
-split; aikit deleted its copy. It now lives at `goinfer/scripts/shard_checkpoint.py` and runs from the
-goinfer root (its `sys.argv` defaults resolve to `goinfer/testdata/gemma-3-270m{,-sharded}`). Action:
+split; aikit deleted its copy. It now lives at `cmd/repotool/shard_checkpoint.go` (`go run ./cmd/repotool shard-checkpoint`) and runs from the
+goinfer root (its defaults resolve to `testdata/gemma-3-270m{,-sharded}`). Action:
 none required unless goinfer wants it gated or under a `scripts/` convention — recorded so it is not a
-second thing that "exists and is composed into no decision". Uses `safetensors.torch` (a torch dep):
-goinfer's to keep or port on goinfer's terms.
+second thing that "exists and is composed into no decision". The Python original used `safetensors.torch`;
+it was ported to Go on 2026-12-07.
 
 **B10 · `aikit` and `aikit/gpu` carry SEPARATE TAG SERIES — the single home for that fact** —
 `linux`, **filed 2026-08-13**
@@ -1071,7 +1075,7 @@ Three instances, one fact, and the third was inside the tool built to check the 
 | **B7** | the manifest's single `aikit_version` field cannot represent two versions; it drifted to `v1.12.0` against a `go.mod` saying `v1.16.0` |
 | **the citation lint** | `backend/webgpu/cuda.go` resolved nowhere, because `required_modules()` read only the root `go.mod` and `aikit/gpu` is not inside `aikit@v1.17.1`'s module-cache directory. Reddened CI on a correct reference |
 
-**THE FACT LIVES IN `scripts/queue_citation_lint.py`'s `required_modules()`**, which now reads *both*
+**THE FACT LIVES IN `cmd/repotool/citation_lint.go:clCtx.requiredModules`**, which now reads *both*
 `go.mod` files — the root for `aikit`, `cuda/go.mod` for `aikit/gpu` — and prints both resolutions
 with every green:
 
@@ -1515,7 +1519,7 @@ of them:
 |---|---|
 | `backend/cuda/resident.go` (decode) | **shares `applySoftcap`** (`4c26a58`) |
 | `backend/cuda/prefill.go` | **shares `applySoftcap`** (`4c26a58`) |
-| `decoder/forwardn.go:Model.lmHeadN` | unchanged (softcap logic itself; line shifted again by later edits elsewhere in the file, retargeted 2026-09-16; previously retargeted 2026-08-24, and 2026-08-15 after P1's edit) — `decoder/` core changes ride the goldens-proof requirement, not a version-gated freeze |
+| `internal/runtime/cpuengine/forwardn.go:Engine.LMHeadN` | unchanged (softcap logic itself; line shifted again by later edits elsewhere in the file, retargeted 2026-09-16; previously retargeted 2026-08-24, and 2026-08-15 after P1's edit) — `decoder/` core changes ride the goldens-proof requirement, not a version-gated freeze |
 | `decoder/model_forward.go:Model.ForwardSubCapture` | unchanged — same freeze |
 | `backend/metal/model.go:buildResident` | unchanged — Metal is on hold for core-numerics surfaces |
 
@@ -1552,7 +1556,7 @@ marks where else the same class may live.
 rediscoveries** — unclaimed. Filed 2026-08-28.
 
 Within one day the same guard was arrived at twice, by different work, without either knowing about
-the other: `gate_cell_idle()` in `scripts/bench_peer.py:gate_cell_idle` (re-check before every cell, refuse on
+the other: `bpGateCellIdle()` in `cmd/repotool/bench_peer_run.go:bpGateCellIdle` (re-check before every cell, refuse on
 timeout), and a `settle()` in the snapshot-cost driver on the `linux` box. Both started as
 check-once-at-start, both were found insufficient the same way, and **both converged on the same
 non-obvious rule: refuse rather than proceed.**
@@ -1605,7 +1609,7 @@ should decide whether a below-bar run should record a row marked as such.
 **G21 · The bench-disk rule is enforced in the two shell/python harnesses and NOT in `cmd/gate`** —
 unclaimed. Filed 2026-08-26 when the rule was consolidated.
 
-`scripts/bench_peer.py` and `scripts/bench_compare.sh` now REFUSE a checkpoint that resolves under
+`go run ./cmd/repotool bench-peer` and `scripts/bench_compare.sh` now REFUSE a checkpoint that resolves under
 `/srv/models` or `/Volumes/` (realpath, so a symlink out of `~/models` is caught). `cmd/gate` reads
 `GOINFER_GATE_MODELS` in two places — `cmd/gate/configs.go:heavyConfig` and `cmd/gate/gpu.go:runGPU`, both defaulting to
 `$HOME/models` — and accepts whatever it is given.
@@ -1767,13 +1771,13 @@ Why Go is *strictly better* here, not just same-language — it dissolves the it
 | finding | state | anchor |
 |---|---|---|
 | C-05 gemma-4 stride on snapshot restore | **fixed**, with a gate | `decoder/kvsnapshot_gemma4_test.go:TestSnapshot_refusesNonUniformKVWidth_C05` |
-| C-06 unvalidated tensor shapes | **fixed**, break-it-first gate | `decoder/serialize_shapecheck_test.go:TestValidateShapes_catchesArchMismatch` |
+| C-06 unvalidated tensor shapes | **fixed**, break-it-first gate | `internal/runtime/giwcodec/serialize_shapecheck_test.go:TestValidateShapes_catchesArchMismatch` |
 | C-08 `_ = gpu.Upload` over zeroed weights | **fixed** — `recordUpload` → `setupErr` → graceful decline | `backend/cuda/resident.go:cudaResident.recordUpload` |
 | C-14 CUDA argmax has no index tie-break | **fixed** at `c6600fc`, gated | `backend/cuda/argmax_tiebreak_test.go:TestArgmaxTieBreak` |
 | C-31 `make([]byte, u32)` unbounded | **fixed** — bounded against the remaining file size before the allocation | `internal/runtime/giw/bundle.go:ReadTokFile` |
 | C-21 embeddings batch cap, un-queued | **fixed** — `checkEmbedInputBounds` caps the input count, gated at the boundary and at +1; the un-queued half is a *documented deliberate decision*, not an omission. The body-cap tests are a different concern (bytes, not count) — covered-by-something-else, which is why they did not answer this | `internal/app/serveapp/embeddings.go:maxEmbedInputs` |
 | C-22 shutdown lock, swallowed second signal | **fixed**, with a named gate — the checkpoint cannot block forever on a busy model, and a second Ctrl-C always kills | `internal/app/serveapp/main.go:Main` |
-| C-30 no mutex in the paging paths | **fixed** — both pagers carry an internal mutex, each citing the audit finding | `decoder/layerpaging.go:layerPager` |
+| C-30 no mutex in the paging paths | **fixed** — both pagers carry an internal mutex, each citing the audit finding | `internal/runtime/paging/layerpaging.go:LayerPager` |
 
 **These are correctness and security items, so a wrong entry costs more here than in P or B — in both
 directions.** Five listed as open were fixed, which wastes attention; and had any been listed as fixed
@@ -1945,7 +1949,7 @@ applies that definition instead of approximating it.
 | piece | what it is |
 |---|---|
 | `testdata/assets.json` | the registry: 10 assets, each with its predicate and its `used_by` gates |
-| `scripts/asset_registry.py` | `preflight` / `check` / `list` / `verdicts` / `census` |
+| `cmd/repotool/asset_registry.go` (`go run ./cmd/repotool asset-registry`) | `preflight` / `check` / `list` / `verdicts` / `census` |
 | `decoder/asset_registry_test.go` | `assetPath(t, env)` + `lookupAsset(env)`, and the registry's own gates |
 | `scripts/parity_sweep.sh` | preflight now sources the registry; its own resolution table is deleted |
 
@@ -2028,7 +2032,7 @@ needlessly dropping a field the buffered path wrote.
 
 **Fixed by testing the real thing:** `hasPopulatedLayers()` checks whether any body matmul weight
 actually has `Rows() > 0`, and `writeHeadGlobals` gates the label on that instead of on which
-writer is in use. `decoder/serialize.go:Weights.hasPopulatedLayers` (`hasPopulatedLayers`).
+writer is in use. `decoder/arch/serialize.go:Weights.HasPopulatedLayers` (`hasPopulatedLayers`).
 
 **The other half mattered more than the byte count.** `quantLabel()`'s own "nothing matched" case
 returns `"native"` — a real, valid quant mode, not an empty string. Measured directly on an
@@ -2159,7 +2163,7 @@ re-derivation counting only variables read *inside a test body* says **41**. The
 to count will get 41 and should know why.
 
 The 42, and the test count behind them (47 test functions), are reproduced by
-`python3 scripts/selector_coverage.py` — the report is the list, so it cannot go stale here.
+`go run ./cmd/gate selector` — the report is the list, so it cannot go stale here.
 
 Seven non-`GOINFER_` variables also gate unselected tests and are excluded as out of scope:
 `G4_TRACE`, `GEMMA3_4B`, `GOMEMLIMIT`, `HOME`, `NOISE_FLOOR_CKPT`, `ROUTER_CAPTURE_OUT`, `ZZBASE`.
@@ -2310,11 +2314,11 @@ Open rows moved from `docs/completed/task-code-comments-2026-10.md` §10 and `do
 (DX11). The full text stays in the archived docs.
 
 - **Comment diet: CC6 diff mode, warning or refusal.** Owner decision, open since CC4 finished. The pre-push census
-  (`scripts/comment_census.py diff`) is a warning today. Owner (Francis) to choose.
+  (`go run ./cmd/repotool comment-census diff`) is a warning today. Owner (Francis) to choose.
 - **Comment diet: open work with no owning doc.** Each item is still unowned: `backend/webgpu/kv_slots.go:slotsBeforeContext` (a discrete
   Vulkan measurement); `backend/webgpu/attention.go` (Metal's `float(pos)*invf[dd]` pattern at long context, unmeasured);
   `backend/metal/batch.go:promptStepAboveFloor` and `backend/metal/paged_fence.go:pagedFenceOn` (off, no queue entry);
-  `backend/cuda/vision_encoder.go:addInPlaceHost` (tower residual add round-trips through the host); `cmd/gate/grade_parity.go:whyNoResult`
+  `backend/cuda/internal/towers/vision_encoder.go:addInPlaceHost` (tower residual add round-trips through the host); `cmd/gate/grade_parity.go:whyNoResult`
   (build-tag reachability); `tokenizer` `byteLevelKnobs` (GGUF `pre="default"`); `Options.LoadAbort` in the decoder package (GGUF direct path only);
   `decoder/weights.go:LoadWeights` (bf16/f16 widen to f32 on load); `decoder/forwardn.go:Model.specRollbackSafe`;
   `internal/runtime/mem/probe/physical_linux.go:Physical` (cgroup `memory.max` not read); `chat/tools.go:Template.RenderToolsSegments`;

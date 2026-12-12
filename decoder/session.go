@@ -3,10 +3,12 @@ package decoder
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/townsendmerino/goinfer/constrain"
 	"github.com/townsendmerino/goinfer/internal/runtime/kvmgr"
+	"github.com/townsendmerino/goinfer/internal/runtime/specdecode"
 )
 
 // Session couples a KVCache with the token sequence currently materialized in
@@ -73,12 +75,12 @@ func (s *Session) UseAdapter(name string) error {
 	if rt == nil {
 		return fmt.Errorf("decoder: no compute-time adapter %q loaded", name)
 	}
-	s.cache.lora = rt
+	s.cache.setLora(rt)
 	return nil
 }
 
 // ClearAdapter reverts this session to the base (merged/no-adapter) projections.
-func (s *Session) ClearAdapter() { s.cache.lora = nil }
+func (s *Session) ClearAdapter() { s.cache.setLora(nil) }
 
 // Reset drops all cached KV, returning the session to empty without freeing the
 // backing arrays (so the next generation re-grows into them).
@@ -132,11 +134,12 @@ func (s *Session) Generate(ctx context.Context, prompt []int, maxTokens int, sp 
 	g := &Generation{}
 
 	// Longest shared token prefix → reuse its KV (cold-prefill on an inexact rewind). An empty
-	// prompt is a generateInto error: don't touch the cache (rewind/reconcile), so a warm session
-	// survives a rejected call.
+	// prompt, or one with an id outside the embedding table, is a generateInto error: don't touch the
+	// cache (rewind/reconcile), so a warm session survives a rejected call.
 	matched := 0
 	g.PrefillSlot, g.PrefillMatch = len(s.tokens), kvmgr.CommonPrefixLen(s.tokens, prompt)
-	if len(prompt) > 0 {
+	accepted := s.m.checkPromptIDs("decoder.Generate", prompt, nil) == nil
+	if accepted {
 		matched = s.rewindForReuse(prompt)
 	}
 	// generateInto sets g.PrefillReused only on the resident path. A plain session takes its CPU/staged path, which never
@@ -151,19 +154,22 @@ func (s *Session) Generate(ctx context.Context, prompt []int, maxTokens int, sp 
 	// After prefill the cache holds the whole prompt; commit appends each generated token as its
 	// forward lands it in the cache, so seq mirrors the cache exactly — including a clean rollback
 	// if a forward errors mid-stream.
-	seq := append([]int(nil), prompt...)
+	seq := slices.Clone(prompt)
 	commit := func(id int) { seq = append(seq, id) }
 
 	s.m.runGen(ctx, out, g, nil, func(ctx context.Context) {
-		// A session always owns its cache, so generateInto's lazy cache allocation is never taken (newCache is nil).
-		s.m.generateInto(ctx, out, g, s.cache, nil, prompt, matched, maxTokens, sp, commit)
 		// Bookkeeping runs before the deferred close, so a consumer that observes the channel close
 		// (and then starts the next request) always sees a reconciled session: tokens == what the
-		// cache holds, no partial position.
-		if len(prompt) > 0 {
-			s.reconcile(seq)
-			s.recordClasses(prompt, matched, batched)
+		// cache holds, no partial position. It is deferred so a panic runGen recovers (a caller's
+		// LogitProcessor) cannot leave the previous turn's tokens over this turn's rows.
+		if accepted {
+			defer func() {
+				s.reconcile(seq)
+				s.recordClasses(prompt, matched, batched)
+			}()
 		}
+		// A session always owns its cache, so generateInto's lazy cache allocation is never taken (newCache is nil).
+		s.m.generateInto(ctx, out, g, s.cache, nil, prompt, matched, maxTokens, sp, commit)
 	})
 	return out, g
 }
@@ -188,7 +194,7 @@ func (s *Session) GenerateNgramSpeculativeAdaptive(ctx context.Context, prompt [
 	if ad.Theta <= 0 { // unset by the caller: take this model's measured verify cost
 		ad.Theta = s.m.verifyTheta()
 	}
-	ad.ensure()
+	specdecode.EnsureAdaptive(ad)
 	if ad.Theta >= 1 {
 		// Theta >= 1 means Depth() would always return 0 (see Model.GenerateNgramSpeculativeAdaptive), so every round would pay
 		// to draft and verify nothing: run plain Session.Generate, which reuses the warm prefix the same way.
@@ -211,26 +217,29 @@ func (s *Session) GenerateGrammarSpeculative(ctx context.Context, prompt []int, 
 	if err := validateGrammarSpec(s.m, mask, drafter, sp); err != nil {
 		return nil, nil, err
 	}
-	if len(prompt) == 0 {
-		return nil, nil, fmt.Errorf("decoder.GenerateGrammarSpeculative: empty prompt")
+	if err := s.m.checkPromptIDs("decoder.GenerateGrammarSpeculative", prompt, nil); err != nil {
+		return nil, nil, err
 	}
 	out := make(chan int)
 	stats := &SpecStats{}
 	g := &Generation{Spec: stats}
 
 	matched := s.rewindForReuse(prompt) // cold-prefill on an inexact rewind
-	seq := append([]int(nil), prompt...)
+	seq := slices.Clone(prompt)
 	commit := func(id int) { seq = append(seq, id) }
 
 	s.m.runGen(ctx, out, g, nil, func(ctx context.Context) {
+		defer func() { s.reconcile(seq) }() // deferred, as in Session.Generate: a recovered panic must not leave stale tokens
 		s.m.genGrammarInto(ctx, out, g, stats, mask, drafter, prompt, matched, maxTokens, K, sp, nil, s.cache, commit)
-		s.reconcile(seq)
 	})
 	return out, g, nil
 }
 
 func (s *Session) genSpec(ctx context.Context, prompt []int, maxTokens int, drafter Drafter, K int, sp SamplingParams, ad *AdaptiveDepth) (<-chan int, *Generation, error) {
 	if err := validateNgramSpec(s.m, drafter, sp); err != nil {
+		return nil, nil, err
+	}
+	if err := s.m.checkPromptIDs("decoder.GenerateNgramSpeculative", prompt, nil); err != nil && len(prompt) > 0 {
 		return nil, nil, err
 	}
 	out := make(chan int)
@@ -243,16 +252,16 @@ func (s *Session) genSpec(ctx context.Context, prompt []int, maxTokens int, draf
 	if len(prompt) > 0 {
 		matched = s.rewindForReuse(prompt) // cold-prefill on an inexact rewind
 	}
-	seq := append([]int(nil), prompt...)
+	seq := slices.Clone(prompt)
 	commit := func(id int) { seq = append(seq, id) }
 
 	s.m.runGen(ctx, out, g, nil, func(ctx context.Context) {
-		s.m.genNgramInto(ctx, out, g, stats, drafter, prompt, matched, maxTokens, K, sp, nil, ad, s.cache, commit)
 		// An empty prompt is a genNgramInto error: skip rewind and reconcile so a rejected call leaves a warm session's KV intact,
-		// as Session.Generate does.
+		// as Session.Generate does. Deferred, as there: a recovered panic must not leave stale tokens.
 		if len(prompt) > 0 {
-			s.reconcile(seq)
+			defer func() { s.reconcile(seq) }() // seq is read when the turn ends, after every commit
 		}
+		s.m.genNgramInto(ctx, out, g, stats, drafter, prompt, matched, maxTokens, K, sp, nil, ad, s.cache, commit)
 	})
 	return out, g, nil
 }

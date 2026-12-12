@@ -2,6 +2,7 @@ package pull
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,11 +11,11 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/townsendmerino/goinfer/internal/runtime/checkpoint"
@@ -141,9 +142,9 @@ func AnyLoads(modelType string) (string, error) {
 }
 
 // safeRepoPath reports whether a repo file path is safe to join under a local directory: relative, no ".." or empty
-// segment, no backslash. A tree listing is remote input.
+// segment, no backslash, no NUL byte. A tree listing is remote input.
 func safeRepoPath(p string) bool {
-	if p == "" || strings.HasPrefix(p, "/") || strings.Contains(p, "\\") {
+	if p == "" || strings.HasPrefix(p, "/") || strings.ContainsAny(p, "\\\x00") {
 		return false
 	}
 	for seg := range strings.SplitSeq(p, "/") {
@@ -152,6 +153,16 @@ func safeRepoPath(p string) bool {
 		}
 	}
 	return true
+}
+
+// resolveURL is the download URL of repo file p, each path segment escaped so a name holding '#', '?' or '%' asks for
+// that file and not a shorter path, a query or a decoded name. repo is already restricted to URL-safe characters.
+func resolveURL(repo, p string) string {
+	segs := strings.Split(p, "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	return hfCDN + "/" + repo + "/resolve/main/" + strings.Join(segs, "/")
 }
 
 // listTree returns every file in the repo's main branch (recursively), with LFS digests.
@@ -165,7 +176,7 @@ func listTree(ctx context.Context, repo string) ([]File, error) {
 		return nil, fmt.Errorf("listing %s: HuggingFace returned %s", repo, resp.Status)
 	}
 	var entries []treeEntry
-	if err := json.NewDecoder(resp.Body).Decode(&entries); err != nil {
+	if err := decodeMeta(resp.Body, &entries); err != nil {
 		return nil, fmt.Errorf("parsing file list: %w", err)
 	}
 	var out []File
@@ -184,7 +195,7 @@ func listTree(ctx context.Context, repo string) ([]File, error) {
 
 // fetchCheckpointMetadata reads a bounded config or index and checks the declared size and digest.
 func fetchCheckpointMetadata(ctx context.Context, repo string, file File, limit int64) ([]byte, error) {
-	resp, err := get(ctx, hfCDN+"/"+repo+"/resolve/main/"+file.Path)
+	resp, err := get(ctx, resolveURL(repo, file.Path))
 	if err != nil {
 		return nil, fmt.Errorf("fetching %s: %w", file.Path, err)
 	}
@@ -308,7 +319,7 @@ func planCheckpointFor(ctx context.Context, repo string, loads func(modelType st
 		p.Files = append(p.Files, f)
 		p.Bytes += f.Size
 	}
-	sort.Slice(p.Files, func(i, j int) bool { return p.Files[i].Path < p.Files[j].Path })
+	slices.SortFunc(p.Files, func(a, b File) int { return cmp.Compare(a.Path, b.Path) })
 	return p, metadata, nil
 }
 
@@ -335,8 +346,8 @@ func fetchCheckpointConfig(ctx context.Context, repo string, file File) ([]byte,
 // declares; a small non-LFS file (config, tokenizer) carries its size only, which is what the tree listing offers. It is the
 // directory's counterpart of a GGUF entry's sha256: the same upstream-re-upload guard, for a set.
 func (p Plan) TreeDigest() string {
-	files := append([]File(nil), p.Files...)
-	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	files := slices.Clone(p.Files)
+	slices.SortFunc(files, func(a, b File) int { return cmp.Compare(a.Path, b.Path) })
 	h := sha256.New()
 	for _, f := range files {
 		sum := f.SHA256
@@ -457,7 +468,7 @@ func checkCompletedRemoteFile(ctx context.Context, root *os.Root, repo string, f
 			return err
 		}
 	}
-	resp, err := get(ctx, hfCDN+"/"+repo+"/resolve/main/"+f.Path)
+	resp, err := get(ctx, resolveURL(repo, f.Path))
 	if err != nil {
 		return fmt.Errorf("checking %s: %w", f.Path, err)
 	}

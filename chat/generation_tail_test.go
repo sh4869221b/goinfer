@@ -1,20 +1,21 @@
 package chat
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
 
 // TestGenerationTail_realTemplates pins GenerationTail on the four checkpoints' real chat templates (testdata/chat_think_goldens), in
-// every thinking setting. The named cases are the ones B35 rests on: Qwen3.5-9B with thinking off ends its prompt with an empty think
-// block its history render drops (docs/measurements/qwen35-reuse-probe-2026-10-18/README.md), and with thinking on with an open one.
+// every thinking setting. The named cases are the ones B35 rests on: Qwen3.5-9B's history keeps the think block the model generated
+// after (chatcore.QwenAssistant), so neither its empty thinking-off block nor its open thinking-on one is a tail.
 // For every case, a real next turn (an actual reply, then a new question) starts with the prompt minus the tail, so a state kept at
 // that point is continued by the next request and not only by the probe.
 func TestGenerationTail_realTemplates(t *testing.T) {
 	want := map[string]string{
-		"qwen3.5-9b false": "<think>\n\n</think>\n\n",
-		"qwen3.5-9b true":  "<think>\n",
-		"qwen3.5-9b unset": "<think>\n",
+		"qwen3.5-9b false": "",
+		"qwen3.5-9b true":  "",
+		"qwen3.5-9b unset": "",
 		"qwen3-4b true":    "",
 	}
 	seen := 0
@@ -39,7 +40,7 @@ func TestGenerationTail_realTemplates(t *testing.T) {
 					}
 				}
 				keep := gen[:len(gen)-len(tail)]
-				next := tm.Render(system, append(append([]Turn(nil), turns...), Turn{Role: "assistant", Content: "Sure, here it is."},
+				next := tm.Render(system, append(slices.Clone(turns), Turn{Role: "assistant", Content: "Sure, here it is."},
 					Turn{Role: "user", Content: "And the next part?"}))
 				if !strings.HasPrefix(next, keep) {
 					t.Errorf("%s thinking=%s %s: a real next turn does not start with the prompt minus its tail", g.Checkpoint, mode, conv)
