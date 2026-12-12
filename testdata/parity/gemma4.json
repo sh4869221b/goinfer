@@ -15,7 +15,7 @@
     "testdata/gemma4-moe-kv-tiny",
     "testdata/gemma4-moe-kv-tiny32"
   ],
-  "deps_hash": "sha256:60505606616d6cf2ebddb15abdea060ef0130a7671fd1d4e90e5e8d33d9ea4a1",
+  "deps_hash": "sha256:4e4a252f86380fb8f0f425b1f9d74107324496091e7cac7a088f659a65f25b97",
   "status": "validated",
   "validated_at": "310a2e44",
   "date": "2026-09-28",
