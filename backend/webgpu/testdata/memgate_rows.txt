@@ -300,6 +300,7 @@ testdata/plamo3-tiny int4/kvprecision-i8
 testdata/plamo3-tiny int4/slots2
 testdata/plamo3-tiny int4/ssm
 testdata/plamo3-tiny int8int8
+testdata/plamo3-tiny int8int8/g32
 testdata/qwen1-tiny f32
 testdata/qwen1-tiny int4
 testdata/qwen1-tiny int4/kv-f16
